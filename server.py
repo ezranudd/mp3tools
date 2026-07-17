@@ -33,6 +33,8 @@ from pydantic import BaseModel
 import album_stream
 import audit
 import browse
+import tagio
+from chars import AUDIO_EXTENSIONS, audio_files
 import fetch_art
 import rip_cd
 import encoding
@@ -729,7 +731,7 @@ def api_album(path: str = Query(...)) -> JSONResponse:
     if not album.is_dir():
         raise HTTPException(status_code=404, detail="album not found")
     tracks = []
-    for mp3 in sorted(album.glob("*.mp3")):
+    for mp3 in audio_files(album):
         tags = browse.read_tags(mp3)
         tracks.append({
             "path": str(mp3),
@@ -830,14 +832,18 @@ def api_collection_remove(request: Request, body: dict) -> JSONResponse:
 
 # ── Audio streaming ───────────────────────────────────────────────────────────
 
+_TRACK_MEDIA_TYPE = {".mp3": "audio/mpeg", ".opus": "audio/ogg"}
+
+
 @app.get("/api/track")
 def api_track(request: Request, path: str = Query(...), cid: str = Query(None)) -> FileResponse:
-    mp3 = _safe(path)
-    if not (mp3.is_file() and mp3.suffix.lower() == ".mp3"):
+    track = _safe(path)
+    media_type = _TRACK_MEDIA_TYPE.get(track.suffix.lower())
+    if not (track.is_file() and media_type):
         raise HTTPException(status_code=404, detail="track not found")
-    _touch_presence(request, cid, track_path=str(mp3))
+    _touch_presence(request, cid, track_path=str(track))
     # FileResponse handles HTTP Range requests, so seeking/streaming work.
-    return FileResponse(mp3, media_type="audio/mpeg")
+    return FileResponse(track, media_type=media_type)
 
 
 def _album_dir(path: str) -> Path:
@@ -1138,18 +1144,18 @@ def _cover_response(album: Path) -> Response:
             if child.is_file() and child.suffix.lower() in _IMAGE_EXTS \
                     and child.stem.lower() == "cover":
                 return FileResponse(child)
-        mp3s = sorted(album.glob("*.mp3"))
-        target = mp3s[0] if mp3s else None
+        tracks = audio_files(album)
+        target = tracks[0] if tracks else None
     else:
-        target = album if album.suffix.lower() == ".mp3" else None
+        target = album if album.suffix.lower() in AUDIO_EXTENSIONS else None
 
     if target is not None and target.is_file():
         try:
-            from mutagen.id3 import ID3
-            apic = ID3(target, translate=False).getall("APIC")
-            if apic:
-                return Response(apic[0].data,
-                                media_type=apic[0].mime or "image/jpeg")
+            audio = tagio.open_audio(target)
+            cover = audio.get_cover() if audio is not None else None
+            if cover is not None:
+                data, mime = cover
+                return Response(data, media_type=mime or "image/jpeg")
         except Exception:
             pass
     raise HTTPException(status_code=404, detail="no cover art")
@@ -1229,7 +1235,7 @@ def _apply_album_art(album_dir: Path, data: bytes, mime: str) -> dict:
     cfg = settings_mod.load(ROOT)
     # Build an ALBUM node so we reuse browse's apply logic verbatim.
     album = browse.Node(browse.ALBUM, album_dir.name, album_dir)
-    album.children = browse._make_tracks(sorted(album_dir.glob("*.mp3")), album)
+    album.children = browse._make_tracks(audio_files(album_dir), album)
     updated, errors = browse.apply_art_to_album(
         album, data, mime, cfg["cover_art"], cfg["cover_art_embed_size"])
     return {"updated": updated, "errors": errors}
@@ -1384,13 +1390,13 @@ def api_track_delete(body: TrackDelete) -> JSONResponse:
     (now-empty) album folder is removed and the artist pruned if it too is empty."""
     _require_idle()
     track = _safe(body.path)                            # rejects paths outside ROOT
-    if not track.is_file() or track.suffix.lower() != ".mp3":
+    if not track.is_file() or track.suffix.lower() not in AUDIO_EXTENSIONS:
         raise HTTPException(status_code=404, detail="track not found")
     album_dir = track.parent
     if album_dir == ROOT or album_dir.parent == ROOT:   # must sit inside an album folder
         raise HTTPException(status_code=400, detail="not a track in an album")
     track.unlink()
-    remaining = sorted(album_dir.glob("*.mp3"))
+    remaining = audio_files(album_dir)
     error = ""
     if remaining:
         _, error = browse.reorder_album(album_dir, remaining)

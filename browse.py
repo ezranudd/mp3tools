@@ -19,6 +19,7 @@ import shutil
 from pathlib import Path
 
 import settings as settings_mod
+import tagio
 from fetch_art import (
     CONFIDENT_MATCH_SCORE,
     fetch_artwork,
@@ -26,6 +27,7 @@ from fetch_art import (
     search_art_sources,
 )
 from chars import (
+    audio_files as _audio_files,
     extract_year as _extract_year,
     normalize as _normalize,
     sanitize as _sanitize,
@@ -104,7 +106,7 @@ class Node:
 # ── Tree construction ─────────────────────────────────────────────────────────
 
 def _mp3s(path: Path) -> list[Path]:
-    return sorted(path.glob("*.mp3"))
+    return _audio_files(path)   # all audio (mp3 + opus), sorted
 
 
 def _subdirs(path: Path) -> list[Path]:
@@ -241,7 +243,39 @@ def _read_tags(path: Path) -> dict[str, str]:
     return tags
 
 
+def _read_tags_via_tagio(path: Path) -> dict[str, str]:
+    """Friendly-key tag dict for a non-MP3 file (e.g. Opus), via the
+    format-agnostic tagio interface. Same shape the MP3 path returns."""
+    audio = tagio.open_audio(path)
+    if audio is None:
+        return {}
+    try:
+        c = audio.read()
+        info = audio.info()
+        result = {
+            "title":       c.get("title") or "",
+            "artist":      c.get("artist") or "",
+            "albumartist": c.get("album_artist") or "",
+            "album":       c.get("album") or "",
+            "year":        c.get("date") or "",
+            "genre":       c.get("genre") or "",
+            "track":       c.get("track") or "",
+        }
+        br = info.get("bitrate_kbps")
+        ln = info.get("length_sec")
+        if br:
+            result["bitrate"] = str(br)
+        if ln is not None:
+            result["length"] = _fmt_dur(ln)
+            result["length_sec"] = int(ln or 0)
+        return result
+    except Exception:
+        return {}
+
+
 def _read_tags_uncached(path: Path) -> dict[str, str]:
+    if path.suffix.lower() != ".mp3":
+        return _read_tags_via_tagio(path)
     try:
         audio = MP3(path, ID3=lambda *a, **kw: ID3(*a, translate=False, **kw))
         t = _load_id3(path)
@@ -284,7 +318,22 @@ def load_album_tags(album: Node) -> None:
     album.loaded = True
 
 
+# Browse edits address tags by ID3 frame id; this maps them to the canonical
+# tagio keys for non-MP3 formats (TDRC/TYER both carry the year → date).
+_FRAME_TO_CANON = {
+    "TIT2": "title", "TPE1": "artist", "TALB": "album", "TYER": "date",
+    "TDRC": "date", "TCON": "genre", "TRCK": "track", "ALBUMARTIST": "album_artist",
+}
+
+
 def _write_tags(path: Path, updates: dict[str, str]) -> None:
+    if path.suffix.lower() != ".mp3":
+        audio = tagio.open_audio(path)
+        if audio is not None:
+            audio.write({_FRAME_TO_CANON[k]: v for k, v in updates.items()
+                         if k in _FRAME_TO_CANON})
+        _TAG_CACHE.pop(str(path), None)
+        return
     _CLS = {
         "TPE1": _TPE1, "TIT2": _TIT2, "TALB": _TALB,
         "TYER": _TYER, "TDRC": _TDRC, "TCON": _TCON, "TRCK": _TRCK,
@@ -385,8 +434,9 @@ class PendingEdit:
 
 # ── Edit builders ─────────────────────────────────────────────────────────────
 
-def _new_track_filename(num: int, width: int, artist_s: str, title_s: str) -> str:
-    return f"{str(num).zfill(width)}. {artist_s} - {title_s}.mp3"
+def _new_track_filename(num: int, width: int, artist_s: str, title_s: str,
+                        ext: str = ".mp3") -> str:
+    return f"{str(num).zfill(width)}. {artist_s} - {title_s}{ext}"
 
 
 def _build_artist_rename(artist: Node, raw: str) -> "PendingEdit | None":
@@ -467,7 +517,7 @@ def _build_album_merge(
         load_album_tags(existing_node)
         existing_paths = [tr.path for tr in existing_node.children]
     else:
-        existing_paths = sorted(new_dir.glob("*.mp3"))
+        existing_paths = _audio_files(new_dir)
 
     n_existing = len(existing_paths)
     n_added    = len(album.children)
@@ -487,7 +537,8 @@ def _build_album_merge(
             continue
         artist_s  = _sanitize(track.tags.get("artist", ""))
         title_s   = _sanitize(track.tags.get("title", ""))
-        new_fname = _new_track_filename(i, width, artist_s, title_s)
+        new_fname = _new_track_filename(i, width, artist_s, title_s,
+                                        track.path.suffix.lower())
         new_path  = new_dir / new_fname
         edit.tag_writes.append((track.path, {"TALB": new_title, "TRCK": f"{i}/{new_total}"}))
         if new_path != track.path:
@@ -591,7 +642,7 @@ def _build_track_title(track: Node, raw: str) -> "PendingEdit | None":
     w        = _track_width(album) if album else 2
     artist_s = _sanitize(t.get("artist", ""))
     title_s  = _sanitize(new_title)
-    new_fname = _new_track_filename(num, w, artist_s, title_s)
+    new_fname = _new_track_filename(num, w, artist_s, title_s, track.path.suffix.lower())
     new_path  = track.path.parent / new_fname
     new_label = _track_label({**t, "title": new_title}, new_path.name)
 
@@ -617,7 +668,7 @@ def _build_track_artist(track: Node, raw: str) -> "PendingEdit | None":
     w        = _track_width(album) if album else 2
     artist_s = _sanitize(new_artist)
     title_s  = _sanitize(t.get("title", ""))
-    new_fname = _new_track_filename(num, w, artist_s, title_s)
+    new_fname = _new_track_filename(num, w, artist_s, title_s, track.path.suffix.lower())
     new_path  = track.path.parent / new_fname
     new_label = _track_label({**t, "artist": new_artist}, new_path.name)
 
@@ -1081,7 +1132,7 @@ def reorder_album(album_dir: Path, ordered_paths: "list[Path]") -> tuple[bool, s
     """Renumber an album's tracks to the given order: write TRCK = i/N and rename
     files to 'NN. Artist - Title.mp3'. Two-phase rename (via temp names) so reorders
     that swap numbers don't collide. Returns (ok, error_string)."""
-    current = sorted(album_dir.glob("*.mp3"))
+    current = _audio_files(album_dir)
     ordered = [Path(p) for p in ordered_paths]
     if set(ordered) != set(current):
         return False, "track set does not match the album"
@@ -1096,7 +1147,8 @@ def reorder_album(album_dir: Path, ordered_paths: "list[Path]") -> tuple[bool, s
         tags = read_tags(path) or {}
         artist_s = _sanitize(tags.get("artist", ""))
         title_s = _sanitize(tags.get("title", "") or path.stem)
-        final = album_dir / _new_track_filename(i, width, artist_s, title_s)
+        final = album_dir / _new_track_filename(i, width, artist_s, title_s,
+                                                path.suffix.lower())
         try:
             _write_tags(path, {"TRCK": f"{str(i).zfill(width)}/{n}"})
         except Exception as exc:
@@ -1176,11 +1228,13 @@ def _apply_art_to_album(album: Node, data: bytes, mime: str,
             errors += 1
 
     if cover_art in ("embed", "both"):
-        for mp3 in sorted(album.path.glob("*.mp3")):
+        for track in _audio_files(album.path):
             try:
-                tags = _load_id3(mp3)
-                tags["APIC:"] = _APIC(encoding=3, mime=mime, type=3, desc="", data=data)
-                tags.save(mp3, v2_version=3, v1=0)
+                audio = tagio.open_audio(track)
+                if audio is None:
+                    errors += 1
+                    continue
+                audio.set_cover(data, mime)
                 updated += 1
             except Exception:
                 errors += 1
@@ -1203,21 +1257,12 @@ def _remove_art_from_album(album: Node, mode: str) -> tuple[int, int]:
                 errors += 1
 
     if mode in ("embed", "both"):
-        for mp3 in sorted(album.path.glob("*.mp3")):
+        for track in _audio_files(album.path):
             try:
-                tags = _load_id3(mp3)
-            except ID3NoHeaderError:
-                continue
-            except Exception:
-                errors += 1
-                continue
-
-            if not tags.getall("APIC"):
-                continue
-
-            try:
-                tags.delall("APIC")
-                tags.save(mp3, v2_version=3, v1=0)
+                audio = tagio.open_audio(track)
+                if audio is None or not audio.has_cover():
+                    continue
+                audio.remove_cover()
                 removed += 1
             except Exception:
                 errors += 1

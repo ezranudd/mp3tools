@@ -17,7 +17,8 @@ from fastapi.testclient import TestClient
 import server
 from mutagen.id3 import ID3
 
-from conftest import make_flac as _make_flac, make_mp3 as _make_mp3, poll as _poll
+from conftest import (make_flac as _make_flac, make_mp3 as _make_mp3,
+                      make_opus as _make_opus, poll as _poll)
 
 pytestmark = pytest.mark.ffmpeg
 
@@ -109,6 +110,37 @@ def test_track_streams_audio(client):
 
 def test_track_rejects_outside_root(client):
     assert client.get("/api/track", params={"path": "/etc/passwd"}).status_code == 403
+
+
+@pytest.mark.opus
+def test_opus_album_browsable_searchable_playable(tmp_path):
+    """An imported .opus album must appear in Browse, be searchable, list with
+    real tags, and stream as audio/ogg (regression: browse/server were mp3-only)."""
+    album = tmp_path / "The Band" / "2019 - Rec"
+    album.mkdir(parents=True)
+    _make_opus(album / "01. The Band - Song One.opus", title="Song One",
+               artist="The Band", albumartist="The Band", album="Rec",
+               date="2019", genre="Rock", tracknumber="1")
+    server.set_root(tmp_path)
+    c = TestClient(server.app, client=("127.0.0.1", 12345))
+
+    tree = c.get("/api/tree").json()
+    assert tree["artists"], "opus album must appear in the tree"
+    album_path = tree["artists"][0]["children"][0]["path"]
+
+    alb = c.get("/api/album", params={"path": album_path}).json()
+    assert len(alb["tracks"]) == 1
+    t = alb["tracks"][0]
+    assert t["title"] == "Song One" and t["artist"] == "The Band"
+    assert t["path"].endswith(".opus")
+
+    found = c.get("/api/search", params={"q": "song one"}).json()
+    assert any(x["path"].endswith(".opus") for x in found["tracks"])
+
+    r = c.get("/api/track", params={"path": t["path"]})
+    assert r.status_code == 200
+    assert r.headers["content-type"] == "audio/ogg"
+    assert r.headers.get("accept-ranges") == "bytes"
 
 
 # ── Search ────────────────────────────────────────────────────────────────────
