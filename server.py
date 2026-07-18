@@ -1238,7 +1238,8 @@ def _apply_album_art(album_dir: Path, data: bytes, mime: str) -> dict:
     album = browse.Node(browse.ALBUM, album_dir.name, album_dir)
     album.children = browse._make_tracks(audio_files(album_dir), album)
     updated, errors = browse.apply_art_to_album(
-        album, data, mime, cfg["cover_art"], cfg["cover_art_embed_size"])
+        album, data, mime, cfg["cover_art"], cfg["cover_art_embed_size"],
+        cfg.get("cover_art_jpeg_quality", 92))
     return {"updated": updated, "errors": errors}
 
 

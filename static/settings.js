@@ -114,6 +114,11 @@ function render() {
         `<label class="field" style="cursor:pointer"><input type="radio" name="cover_art" value="${v}" ${v === ca ? "checked" : ""}> ${v}</label>`).join("")}
       <div class="field"><label>Max embed size (px, 0 = no resize)</label>
         <input type="number" id="ca_size" value="${escapeAttr(cfg.cover_art_embed_size ?? 500)}" style="width:100px"></div>
+      <div class="field"><label>JPEG quality (baseline, universally compatible)</label>
+        <select id="ca_quality" style="width:160px">
+          ${[[88, "88 (smaller files)"], [92, "92 (balanced)"], [95, "95 (high quality)"]].map(([v, l]) =>
+            `<option value="${v}" ${(cfg.cover_art_jpeg_quality ?? 92) === v ? "selected" : ""}>${l}</option>`).join("")}
+        </select></div>
     </div>
 
     <div class="card"><h4>Standardize / Import</h4>
@@ -221,6 +226,7 @@ async function save() {
   const body = {
     cover_art: container.querySelector('input[name="cover_art"]:checked').value,
     cover_art_embed_size: Math.max(0, parseInt(container.querySelector("#ca_size").value, 10) || 0),
+    cover_art_jpeg_quality: parseInt(container.querySelector("#ca_quality").value, 10) || 92,
     art_sources: {},
     theaudiodb_api_key: container.querySelector("#adb_key").value.trim(),
     discogs_token: container.querySelector("#dgs_token").value.trim(),

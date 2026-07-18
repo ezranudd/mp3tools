@@ -317,6 +317,7 @@ def _run_standardize(job: Job, params: dict) -> None:
     cfg = settings_mod.load(root)
     cover_art = cfg.get("cover_art", "folder")
     cover_art_size = cfg.get("cover_art_embed_size", 500)
+    cover_art_quality = cfg.get("cover_art_jpeg_quality", 92)
     fetch_art_online = cfg.get("fetch_art_online", False)
     enforce_artist = cfg.get("enforce_artist_equals_album_artist", False)
     replace_brackets = cfg.get("replace_brackets_with_parentheses", False)
@@ -389,7 +390,8 @@ def _run_standardize(job: Job, params: dict) -> None:
         job.set_progress("Embed cover art", percent=int(done_phases / total_phases * 100))
         job.add_sep("Step 15: Embed cover art")
         std.step_embed_cover_art(root, dry_run, max_size=cover_art_size,
-                                 delete_covers=(cover_art == "embed"))
+                                 delete_covers=(cover_art == "embed"),
+                                 quality=cover_art_quality)
         done_phases += 1
 
     if fetch_art_online and not job.cancelled:
@@ -397,7 +399,8 @@ def _run_standardize(job: Job, params: dict) -> None:
                          percent=int(done_phases / total_phases * 100))
         job.add_sep("Step 16: Fetch missing album art online")
         std.step_fetch_missing_art(root, dry_run, settings=cfg,
-                                   cover_art=cover_art, max_size=cover_art_size)
+                                   cover_art=cover_art, max_size=cover_art_size,
+                                   quality=cover_art_quality)
         done_phases += 1
 
     print("\nDone.")
@@ -420,6 +423,7 @@ def _run_import(job: Job, params: dict) -> None:
             cover_art=cfg.get("cover_art", "folder"),
             cover_art_size=cfg.get("cover_art_embed_size", 500),
             settings=cfg,
+            cover_art_quality=cfg.get("cover_art_jpeg_quality", 92),
             preview_fn=job.preview_fn,   # all editing is graphical; no text/choice prompts
             overall=job.import_progress,  # total-progress bar + ETA (not per-file)
         )
@@ -481,6 +485,7 @@ def _run_rip(job: Job, params: dict) -> None:
             cover_art=cfg.get("cover_art", "folder"),
             cover_art_size=cfg.get("cover_art_embed_size", 500),
             settings=cfg,
+            cover_art_quality=cfg.get("cover_art_jpeg_quality", 92),
             preview_fn=job.preview_fn,   # all editing is graphical; no text/choice prompts
             overall=job.import_progress,  # total-progress bar + ETA (not per-file)
         )

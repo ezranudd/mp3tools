@@ -38,6 +38,7 @@ from pathlib import Path
 
 import settings as settings_mod
 from convert_lossless import step_convert_lossless
+from fetch_art import DEFAULT_JPEG_QUALITY, normalize_cover_art
 from chars import (
     AUDIO_EXTENSIONS,
     audio_files,
@@ -1691,33 +1692,21 @@ def _find_cover_file(folder: Path) -> Path | None:
     return None
 
 
-def _prepare_cover_data(image_path: Path, max_size: int) -> tuple[bytes, str] | None:
+def _prepare_cover_data(image_path: Path, max_size: int,
+                        quality: int = DEFAULT_JPEG_QUALITY) -> tuple[bytes, str] | None:
     try:
         suffix = image_path.suffix.lower()
         mime   = "image/jpeg" if suffix in (".jpg", ".jpeg") else "image/png"
         data   = image_path.read_bytes()
-        if max_size > 0:
-            try:
-                import io
-                from PIL import Image
-                img = Image.open(image_path)
-                if img.width > max_size or img.height > max_size:
-                    img = img.convert("RGB")
-                    img.thumbnail((max_size, max_size), Image.LANCZOS)
-                    buf = io.BytesIO()
-                    img.save(buf, "JPEG", quality=88)
-                    data = buf.getvalue()
-                    mime = "image/jpeg"
-            except ImportError:
-                pass
-        return data, mime
+        return normalize_cover_art(data, mime, max_size, quality)
     except Exception as e:
         print(f"  ERROR reading {image_path.name}: {e}")
         return None
 
 
 def step_embed_cover_art(root: Path, dry_run: bool,
-                         max_size: int = 500, delete_covers: bool = False) -> dict:
+                         max_size: int = 500, delete_covers: bool = False,
+                         quality: int = DEFAULT_JPEG_QUALITY) -> dict:
     _header(15, "Embed cover art")
     stats = {"embedded": 0, "already_ok": 0, "no_cover": 0, "errors": 0}
 
@@ -1730,7 +1719,7 @@ def step_embed_cover_art(root: Path, dry_run: bool,
                 stats["no_cover"] += 1
             continue
 
-        prepared = _prepare_cover_data(cover, max_size)
+        prepared = _prepare_cover_data(cover, max_size, quality)
         if not prepared:
             stats["errors"] += 1
             continue
@@ -1818,10 +1807,10 @@ def _album_search_terms(folder: Path) -> tuple[str, str]:
 
 
 def _apply_art_to_folder(folder: Path, data: bytes, mime: str,
-                          cover_art: str, max_size: int) -> tuple[int, int]:
+                          cover_art: str, max_size: int,
+                          quality: int = DEFAULT_JPEG_QUALITY) -> tuple[int, int]:
     """Write/embed artwork per cover_art mode. Returns (updated, errors)."""
-    from fetch_art import resize_artwork
-    data, mime = resize_artwork(data, mime, max_size)
+    data, mime = normalize_cover_art(data, mime, max_size, quality)
 
     updated = errors = 0
 
@@ -1856,7 +1845,8 @@ def _apply_art_to_folder(folder: Path, data: bytes, mime: str,
 def step_fetch_missing_art(root: Path, dry_run: bool,
                             settings: dict | None = None,
                             cover_art: str = "folder",
-                            max_size: int = 500) -> dict:
+                            max_size: int = 500,
+                            quality: int = DEFAULT_JPEG_QUALITY) -> dict:
     _header(16, "Fetch missing album art online")
     from fetch_art import CONFIDENT_MATCH_SCORE, search_art_sources, fetch_artwork
 
@@ -1920,7 +1910,7 @@ def step_fetch_missing_art(root: Path, dry_run: bool,
             stats["errors"] += 1
             continue
 
-        _, errs = _apply_art_to_folder(folder, data, mime, cover_art, max_size)
+        _, errs = _apply_art_to_folder(folder, data, mime, cover_art, max_size, quality)
         if errs:
             stats["errors"] += errs
         else:
@@ -2011,6 +2001,7 @@ Examples:
     cover_art        = args.cover_art or sett["cover_art"]
     cover_art_size   = (args.cover_art_size if args.cover_art_size is not None
                         else sett["cover_art_embed_size"])
+    cover_art_quality = sett.get("cover_art_jpeg_quality", DEFAULT_JPEG_QUALITY)
     fetch_art_online        = sett.get("fetch_art_online", False)
     enforce_track_artist    = sett.get("enforce_artist_equals_album_artist", False)
     replace_title_brackets  = sett.get("replace_brackets_with_parentheses", False)
@@ -2081,6 +2072,7 @@ Examples:
                 root, args.dry_run,
                 max_size=cover_art_size,
                 delete_covers=(cover_art == "embed"),
+                quality=cover_art_quality,
             )
 
     if (not step_filter and fetch_art_online) or (step_filter and 16 in step_filter):
@@ -2089,6 +2081,7 @@ Examples:
                 settings=sett,
                 cover_art=cover_art,
                 max_size=cover_art_size,
+                quality=cover_art_quality,
             )
 
     print("\n" + "=" * 60)

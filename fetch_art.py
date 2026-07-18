@@ -5,7 +5,8 @@ Public API
   search_art_sources(artist, album, settings, interactive=False) -> list[dict]
   search_itunes(artist, album, limit=5)                          -> list[dict]
   fetch_artwork(url)                                             -> (bytes, mime)
-  resize_artwork(data, mime, max_size)                           -> (bytes, mime)
+  normalize_cover_art(data, mime, max_size, quality)             -> (bytes, "image/jpeg")
+  resize_artwork = normalize_cover_art  (back-compat alias)
 """
 import difflib
 import json
@@ -430,23 +431,36 @@ def fetch_artwork(url: str) -> tuple[bytes, str]:
     return data, mime
 
 
-def resize_artwork(data: bytes, mime: str, max_size: int) -> tuple[bytes, str]:
-    """Resize image to at most max_size x max_size. Falls back to original if Pillow unavailable."""
-    if max_size <= 0:
-        return data, mime
+DEFAULT_JPEG_QUALITY = 92
+
+
+def normalize_cover_art(data: bytes, mime: str, max_size: int,
+                        quality: int = DEFAULT_JPEG_QUALITY) -> tuple[bytes, str]:
+    """Normalize cover art to a universally-compatible **baseline JPEG**.
+
+    Always re-encodes (never passes the source bytes through) so progressive JPEGs and
+    PNGs — which Rockbox's embedded-art loader refuses to display — become baseline JPEG
+    with 4:2:0 chroma subsampling and optimized Huffman tables. Downscales to at most
+    ``max_size`` x ``max_size`` first (0 = no resize). Returns ``(bytes, "image/jpeg")``.
+
+    Falls back to the original bytes/mime only if Pillow is unavailable — in that case
+    Rockbox-safe output cannot be guaranteed.
+    """
     try:
         from io import BytesIO
         from PIL import Image
         img = Image.open(BytesIO(data))
-        if max(img.width, img.height) > max_size:
+        if max_size > 0 and max(img.width, img.height) > max_size:
             img.thumbnail((max_size, max_size), Image.LANCZOS)
-            buf = BytesIO()
-            if "jpeg" in mime or "jpg" in mime:
-                img = img.convert("RGB")
-                img.save(buf, "JPEG", quality=88)
-            else:
-                img.save(buf, "PNG")
-            return buf.getvalue(), mime
+        img = img.convert("RGB")
+        buf = BytesIO()
+        img.save(buf, "JPEG", quality=quality, progressive=False,
+                 subsampling="4:2:0", optimize=True)
+        return buf.getvalue(), "image/jpeg"
     except ImportError:
         pass
     return data, mime
+
+
+# Back-compat alias: the historical name, now baseline-normalizing.
+resize_artwork = normalize_cover_art

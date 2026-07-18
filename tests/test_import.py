@@ -123,11 +123,20 @@ def test_find_cover_none(tmp_path):
     assert _find_cover(tmp_path) is None
 
 
-def test_prepare_cover_data_small_image_passthrough(tmp_path):
+def test_prepare_cover_data_normalizes_to_baseline_jpeg(tmp_path):
+    # Even a small PNG that needs no resize is re-encoded to baseline JPEG so
+    # Rockbox's embedded-art loader (baseline-only) can display it.
+    Image = pytest.importorskip("PIL.Image")
+    import io
     p = tmp_path / "cover.png"
     p.write_bytes(TINY_PNG)
+
     data, mime = _prepare_cover_data(p, max_size=500)
-    assert data == TINY_PNG and mime == "image/png"
+
+    assert mime == "image/jpeg"
+    out = Image.open(io.BytesIO(data))
+    assert out.format == "JPEG"
+    assert not out.info.get("progression")     # baseline, not progressive
 
 
 def test_prepare_cover_data_resizes_large_image(tmp_path):
@@ -141,6 +150,7 @@ def test_prepare_cover_data_resizes_large_image(tmp_path):
     assert mime == "image/jpeg"               # resize re-encodes as JPEG
     out = Image.open(io.BytesIO(data))
     assert max(out.size) <= 200
+    assert not out.info.get("progression")     # baseline, not progressive
 
 
 def test_prepare_cover_data_unreadable_returns_none(tmp_path):

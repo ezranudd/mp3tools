@@ -23,6 +23,7 @@ from mutagen import File as _AudioFile
 import settings as settings_mod
 import encoding
 import tagio
+from fetch_art import DEFAULT_JPEG_QUALITY, normalize_cover_art
 from convert_lossless import (
     LOSSLESS_EXTENSIONS, find_lossless, read_lossless_tags,
     read_cue_tracks, has_lame_header, _has_lame_binary, _lame_pipe,
@@ -396,37 +397,25 @@ def _find_cover(folder: Path) -> Path | None:
     return None
 
 
-def _prepare_cover_data(image_path: Path, max_size: int) -> tuple[bytes, str] | None:
+def _prepare_cover_data(image_path: Path, max_size: int,
+                        quality: int = DEFAULT_JPEG_QUALITY) -> tuple[bytes, str] | None:
     try:
         suffix = image_path.suffix.lower()
         mime   = "image/jpeg" if suffix in (".jpg", ".jpeg") else "image/png"
         data   = image_path.read_bytes()
-        if max_size > 0:
-            try:
-                import io
-                from PIL import Image
-                img = Image.open(image_path)
-                if img.width > max_size or img.height > max_size:
-                    img = img.convert("RGB")
-                    img.thumbnail((max_size, max_size), Image.LANCZOS)
-                    buf = io.BytesIO()
-                    img.save(buf, "JPEG", quality=88)
-                    data = buf.getvalue()
-                    mime = "image/jpeg"
-            except ImportError:
-                pass
-        return data, mime
+        return normalize_cover_art(data, mime, max_size, quality)
     except Exception as e:
         print(f"  ERROR reading {image_path.name}: {e}")
         return None
 
 
 def _create_placeholder_cover(path: Path) -> bool:
-    """Write a 600x600 solid dark-grey JPEG. Returns True on success."""
+    """Write a 600x600 solid dark-grey baseline JPEG. Returns True on success."""
     try:
         from PIL import Image
         img = Image.new("RGB", (600, 600), color=(30, 30, 30))
-        img.save(path, "JPEG", quality=85)
+        img.save(path, "JPEG", quality=85, progressive=False,
+                 subsampling="4:2:0", optimize=True)
         return True
     except ImportError:
         print("    (Pillow not installed — run: pip install Pillow)")
@@ -436,23 +425,23 @@ def _create_placeholder_cover(path: Path) -> bool:
         return False
 
 
-def _fetch_art_url(url: str, max_size: int) -> tuple[bytes, str] | None:
-    """Download a specific artwork URL (user/auto choice) and resize. None on failure."""
+def _fetch_art_url(url: str, max_size: int,
+                   quality: int = DEFAULT_JPEG_QUALITY) -> tuple[bytes, str] | None:
+    """Download a specific artwork URL (user/auto choice) and normalize. None on failure."""
     try:
-        from fetch_art import fetch_artwork, resize_artwork
+        from fetch_art import fetch_artwork
         data, mime = fetch_artwork(url)
-        if max_size > 0:
-            data, mime = resize_artwork(data, mime, max_size)
-        return data, mime
+        return normalize_cover_art(data, mime, max_size, quality)
     except Exception as e:
         print(f"  Cover       : art fetch failed: {e}")
         return None
 
 
-def _try_fetch_art(artist: str, album: str, settings: dict, max_size: int) -> tuple[bytes, str] | None:
+def _try_fetch_art(artist: str, album: str, settings: dict, max_size: int,
+                   quality: int = DEFAULT_JPEG_QUALITY) -> tuple[bytes, str] | None:
     """Fetch album art online. Returns (data, mime) on a confident match, else None."""
     try:
-        from fetch_art import CONFIDENT_MATCH_SCORE, search_art_sources, fetch_artwork, resize_artwork
+        from fetch_art import CONFIDENT_MATCH_SCORE, search_art_sources, fetch_artwork
     except ImportError:
         return None
     try:
@@ -467,9 +456,7 @@ def _try_fetch_art(artist: str, album: str, settings: dict, max_size: int) -> tu
         print(f"  Cover       : found via {source_s}: "
               f"{result.get('artist', '')} - {result.get('album', '')}")
         data, mime = fetch_artwork(result["url"])
-        if max_size > 0:
-            data, mime = resize_artwork(data, mime, max_size)
-        return data, mime
+        return normalize_cover_art(data, mime, max_size, quality)
     except Exception as e:
         print(f"  Cover       : art fetch failed: {e}")
         return None
@@ -498,6 +485,7 @@ def _headless_preview(entries, has_lossless: bool,
 def import_tracks(source: Path, library: Path, dry_run: bool,
                   cover_art: str = "folder", cover_art_size: int = 500,
                   settings: dict | None = None,
+                  cover_art_quality: int = DEFAULT_JPEG_QUALITY,
                   *, preview_fn=None, progress=None, overall=None) -> None:
     print(f"Source  : {source}")
     print(f"Library : {library}")
@@ -716,7 +704,7 @@ def import_tracks(source: Path, library: Path, dry_run: bool,
 
         cover_apic_data: tuple[bytes, str] | None = None
         if cover_art in ("embed", "both") and cover_src:
-            cover_apic_data = _prepare_cover_data(cover_src, cover_art_size)
+            cover_apic_data = _prepare_cover_data(cover_src, cover_art_size, cover_art_quality)
             if cover_apic_data:
                 print(f"  Cover art  : embedding from {cover_src.name}")
 
@@ -725,9 +713,10 @@ def import_tracks(source: Path, library: Path, dry_run: bool,
         fetched_art: tuple[bytes, str] | None = None
         if cover_src is None and not dry_run and not art_none:
             if art_url:
-                fetched_art = _fetch_art_url(art_url, cover_art_size)
+                fetched_art = _fetch_art_url(art_url, cover_art_size, cover_art_quality)
             elif settings and settings.get("fetch_art_online"):
-                fetched_art = _try_fetch_art(album_artist_tag, album_tag, settings, cover_art_size)
+                fetched_art = _try_fetch_art(album_artist_tag, album_tag, settings,
+                                             cover_art_size, cover_art_quality)
             if fetched_art and cover_art in ("embed", "both"):
                 cover_apic_data = fetched_art
 
@@ -845,14 +834,16 @@ def import_tracks(source: Path, library: Path, dry_run: bool,
         # ── Cover image file ───────────────────────────────────────────────────
         if cover_art in ("folder", "both"):
             if cover_src:
-                dest_cover = dest_folder / ("cover" + cover_src.suffix.lower())
+                dest_cover = dest_folder / "cover.jpg"
                 if not dest_cover.exists():
                     print(f"  Cover       : {cover_src.name}  →  {dest_cover.name}")
                     if not dry_run:
-                        try:
-                            shutil.copy2(cover_src, dest_cover)
-                        except Exception as e:
-                            print(f"    ERROR copying cover: {e}")
+                        prepared = _prepare_cover_data(cover_src, cover_art_size, cover_art_quality)
+                        if prepared:
+                            try:
+                                dest_cover.write_bytes(prepared[0])
+                            except Exception as e:
+                                print(f"    ERROR writing cover: {e}")
             else:
                 has_cover = dest_folder.exists() and any(
                     f.is_file() and f.stem.lower() == "cover"
@@ -860,7 +851,7 @@ def import_tracks(source: Path, library: Path, dry_run: bool,
                     for f in dest_folder.iterdir()
                 )
                 if not has_cover:
-                    # Prefer renaming an existing image over generating a blank placeholder.
+                    # Prefer normalizing an existing image over generating a blank placeholder.
                     existing_img = None
                     if dest_folder.exists():
                         for f in sorted(dest_folder.iterdir()):
@@ -869,13 +860,17 @@ def import_tracks(source: Path, library: Path, dry_run: bool,
                                 break
 
                     if existing_img:
-                        dest_cover = dest_folder / ("cover" + existing_img.suffix.lower())
+                        dest_cover = dest_folder / "cover.jpg"
                         print(f"  Cover       : {existing_img.name}  →  {dest_cover.name}")
                         if not dry_run:
-                            try:
-                                existing_img.rename(dest_cover)
-                            except Exception as e:
-                                print(f"    ERROR renaming cover: {e}")
+                            prepared = _prepare_cover_data(existing_img, cover_art_size, cover_art_quality)
+                            if prepared:
+                                try:
+                                    dest_cover.write_bytes(prepared[0])
+                                    if existing_img != dest_cover:
+                                        existing_img.unlink()
+                                except Exception as e:
+                                    print(f"    ERROR writing cover: {e}")
                     elif fetched_art:
                         data, mime = fetched_art
                         ext = ".jpg" if ("jpeg" in mime or "jpg" in mime) else ".png"
@@ -954,10 +949,11 @@ Examples:
     cover_art      = args.cover_art or sett["cover_art"]
     cover_art_size = (args.cover_art_size if args.cover_art_size is not None
                       else sett["cover_art_embed_size"])
+    cover_art_quality = sett.get("cover_art_jpeg_quality", DEFAULT_JPEG_QUALITY)
 
     import_tracks(src_resolved, lib_resolved, args.dry_run,
                   cover_art=cover_art, cover_art_size=cover_art_size,
-                  settings=sett)
+                  settings=sett, cover_art_quality=cover_art_quality)
 
 
 if __name__ == "__main__":

@@ -22,8 +22,9 @@ import settings as settings_mod
 import tagio
 from fetch_art import (
     CONFIDENT_MATCH_SCORE,
+    DEFAULT_JPEG_QUALITY,
     fetch_artwork,
-    resize_artwork,
+    normalize_cover_art,
     search_art_sources,
 )
 from chars import (
@@ -380,9 +381,10 @@ def album_search_terms(album: Node) -> tuple[str, str]:
 
 
 def apply_art_to_album(album: Node, data: bytes, mime: str,
-                       cover_art: str, cover_art_size: int) -> tuple[int, int]:
+                       cover_art: str, cover_art_size: int,
+                       quality: int = DEFAULT_JPEG_QUALITY) -> tuple[int, int]:
     """Write/embed art for *album*. Returns (updated, errors)."""
-    return _apply_art_to_album(album, data, mime, cover_art, cover_art_size)
+    return _apply_art_to_album(album, data, mime, cover_art, cover_art_size, quality)
 
 
 # ── Visible flat list ─────────────────────────────────────────────────────────
@@ -1208,9 +1210,10 @@ def _album_search_terms(node: Node) -> tuple[str, str]:
 
 
 def _apply_art_to_album(album: Node, data: bytes, mime: str,
-                         cover_art: str, cover_art_size: int) -> tuple[int, int]:
+                         cover_art: str, cover_art_size: int,
+                         quality: int = DEFAULT_JPEG_QUALITY) -> tuple[int, int]:
     """Write/embed art for *album*. Returns (updated, errors)."""
-    data, mime = resize_artwork(data, mime, cover_art_size)
+    data, mime = normalize_cover_art(data, mime, cover_art_size, quality)
     updated = errors = 0
 
     if cover_art in ("folder", "both"):

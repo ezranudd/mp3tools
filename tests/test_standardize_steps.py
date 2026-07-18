@@ -824,12 +824,22 @@ def _cover_album(root):
     return album
 
 
+def _assert_baseline_jpeg(data: bytes) -> None:
+    """Cover art is always normalized to a baseline (non-progressive) JPEG."""
+    import io
+    from PIL import Image
+    img = Image.open(io.BytesIO(data))
+    assert img.format == "JPEG"
+    assert not img.info.get("progression")
+
+
 def test_embed_cover_art_fix(tmp_path):
+    pytest.importorskip("PIL")
     album = _cover_album(tmp_path)
     stats = st.step_embed_cover_art(tmp_path, False)
     assert stats["embedded"] == 2 and stats["errors"] == 0
     for f in album.glob("*.mp3"):
-        assert tags_of(f)["APIC:"].data == TINY_PNG
+        _assert_baseline_jpeg(tags_of(f)["APIC:"].data)   # re-encoded, not raw PNG
     assert (album / "cover.jpg").exists()      # kept unless delete_covers
 
 
@@ -884,7 +894,9 @@ def test_fetch_missing_art_writes_cover(tmp_path, monkeypatch):
     stats = st.step_fetch_missing_art(tmp_path, False)
 
     assert stats["fetched"] == 1 and stats["by_source"] == {"TestSrc": 1}
-    assert (album / "cover.png").read_bytes() == TINY_PNG
+    # Fetched art is normalized to a baseline JPEG cover.jpg (never a raw .png).
+    assert not (album / "cover.png").exists()
+    _assert_baseline_jpeg((album / "cover.jpg").read_bytes())
 
 
 def test_fetch_missing_art_embed_mode(tmp_path, monkeypatch):
@@ -893,7 +905,7 @@ def test_fetch_missing_art_embed_mode(tmp_path, monkeypatch):
     mk(album / "01. Artist - One.mp3", TIT2="One", TRCK="01/1")
     _mock_art_search(monkeypatch)
     st.step_fetch_missing_art(tmp_path, False, cover_art="embed")
-    assert tags_of(album / "01. Artist - One.mp3")["APIC:"].data == TINY_PNG
+    _assert_baseline_jpeg(tags_of(album / "01. Artist - One.mp3")["APIC:"].data)
 
 
 def test_fetch_missing_art_low_confidence_skipped(tmp_path, monkeypatch):

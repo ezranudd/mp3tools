@@ -67,6 +67,7 @@ def _migrate(library_root: Path) -> None:
 DEFAULTS: dict = {
     "cover_art":            "both",    # "folder" | "embed" | "both" — many DAPs only show embedded art
     "cover_art_embed_size": 500,       # pixels; 0 = no resize
+    "cover_art_jpeg_quality": 92,      # 88 | 92 | 95 — all art re-encoded to baseline JPEG (Rockbox-safe)
     "enforce_artist_equals_album_artist": False,
     "replace_brackets_with_parentheses":  False,
     "fetch_art_online":     False,     # run step 15 during standardize
@@ -157,6 +158,8 @@ def load(library_root: Path) -> dict:
                 settings["cover_art"] = data["cover_art"]
             if isinstance(data.get("cover_art_embed_size"), int):
                 settings["cover_art_embed_size"] = max(0, data["cover_art_embed_size"])
+            if data.get("cover_art_jpeg_quality") in (88, 92, 95):
+                settings["cover_art_jpeg_quality"] = data["cover_art_jpeg_quality"]
             if isinstance(data.get("enforce_artist_equals_album_artist"), bool):
                 settings["enforce_artist_equals_album_artist"] = data["enforce_artist_equals_album_artist"]
             if isinstance(data.get("replace_brackets_with_parentheses"), bool):
