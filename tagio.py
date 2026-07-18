@@ -364,9 +364,17 @@ class OpusTags(AudioTags):
 
     def info(self) -> dict:
         i = self._audio.info
+        length = float(i.length) if i.length else None
+        # mutagen's OggOpus info exposes no `bitrate` (Opus is VBR), so derive an
+        # average from encoded size / duration — the figure players report too.
         br = getattr(i, "bitrate", None)
-        return {"bitrate_kbps": int(br / 1000) if br else None,
-                "length_sec": float(i.length) if i.length else None}
+        if not br and length:
+            try:
+                br = self.path.stat().st_size * 8 / length
+            except OSError:
+                br = None
+        return {"bitrate_kbps": round(br / 1000) if br else None,
+                "length_sec": length}
 
     def diagnostics(self) -> dict:
         return {}

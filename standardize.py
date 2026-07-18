@@ -312,7 +312,7 @@ def step_merge_subfolders(root: Path, dry_run: bool,
     # Walk sorted so deepest paths come first (rglob collects all, then sort by depth)
     candidates: list[Path] = []
     for d in sorted(root.rglob("*"), key=lambda p: len(p.parts), reverse=True):
-        if d.is_dir():
+        if d.is_dir() and ".mp3tools" not in d.parts:
             subs = _music_subfolders(d)
             if subs:
                 candidates.append(d)
@@ -776,7 +776,8 @@ def step_normalize_chars(root: Path, dry_run: bool) -> dict:
     # Sort deepest-first so children are renamed before parents; otherwise
     # renaming a parent invalidates the child's path and the child is skipped.
     for folder in sorted(root.rglob("*"), key=lambda p: len(p.parts), reverse=True):
-        if folder.is_dir() and folder != root and has_special_chars(folder.name):
+        if (folder.is_dir() and folder != root and ".mp3tools" not in folder.parts
+                and has_special_chars(folder.name)):
             new_name = normalize_string(folder.name)
             new_path = folder.parent / new_name
             if new_path != folder:

@@ -25,11 +25,18 @@ def is_audio(path) -> bool:
 
 def audio_files(folder, recursive: bool = False) -> list:
     """Sorted audio files (AUDIO_EXTENSIONS) directly in *folder*, or recursively.
-    The multi-format replacement for the old sorted(glob("*.mp3")) calls."""
+    The multi-format replacement for the old sorted(glob("*.mp3")) calls.
+
+    The reserved ``.mp3tools`` directory (settings + the streaming/transcode
+    cache, whose entries can share our audio extensions) is never library
+    content, so it is excluded from discovery for every consumer (audit,
+    standardize, browse)."""
     from pathlib import Path
     folder = Path(folder)
     walk = folder.rglob("*") if recursive else folder.glob("*")
-    return sorted(p for p in walk if p.is_file() and p.suffix.lower() in AUDIO_EXTENSIONS)
+    return sorted(p for p in walk
+                  if p.is_file() and p.suffix.lower() in AUDIO_EXTENSIONS
+                  and ".mp3tools" not in p.parts)
 
 # Typographic apostrophes → ASCII '  and curly quotes → ASCII "  (U+2018–U+201F).
 CHAR_REPLACEMENTS: dict[str, str] = {

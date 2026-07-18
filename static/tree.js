@@ -681,6 +681,19 @@ function renderAlbumEditInto(container, st) {
     coverImg.classList.add("editcover");
     coverImg.title = "Click to change cover art";
     coverImg.onclick = () => findArt(st);
+    // With no art the <img> would hide itself (invisible → unclickable), leaving
+    // no way to add art. Swap in a clickable placeholder so missing-art albums
+    // can still open the art picker.
+    const toPlaceholder = () => {
+      const ph = document.createElement("div");
+      ph.className = "cover editcover placeholder";
+      ph.title = "Click to add cover art";
+      ph.innerHTML = `<span>No art<br><small>click to add</small></span>`;
+      ph.onclick = () => findArt(st);
+      coverImg.replaceWith(ph);
+    };
+    coverImg.onerror = toPlaceholder;
+    if (coverImg.complete && coverImg.naturalWidth === 0) toPlaceholder();
   }
 
   container.querySelector('[data-act="addcoll"]').onclick = () =>
