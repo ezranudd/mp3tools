@@ -736,6 +736,7 @@ def api_album(path: str = Query(...)) -> JSONResponse:
         tracks.append({
             "path": str(mp3),
             "label": browse.track_label(tags, mp3.name),
+            "codec": mp3.suffix.lstrip(".").upper(),   # MP3 / OPUS
             **tags,
         })
     return JSONResponse({"path": str(album), "tracks": tracks})

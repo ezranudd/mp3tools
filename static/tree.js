@@ -577,16 +577,17 @@ function trackTable(tracks, { tableClass = "", rowClass = "", extraHead = "" }, 
     <tr class="${rowClass}" data-path="${escapeAttr(t.path)}">${cells(t)}</tr>`).join("");
   return `
     <table${tableClass ? ` class="${tableClass}"` : ""}>
-      <thead><tr><th>#</th><th>Title</th><th>Artist</th><th class="tdur">Time</th><th>Rate</th>${extraHead}</tr></thead>
+      <thead><tr><th>#</th><th>Title</th><th>Artist</th><th class="tdur">Time</th><th class="tcodec">Codec</th><th>Rate</th>${extraHead}</tr></thead>
       <tbody>${rows}</tbody>
     </table>
     <div class="albumtotals">${albumMetaLine(tracks)}</div>`;
 }
 
-// Shared trailing cells (Time + Rate) — identical in both modes.
+// Shared trailing cells (Time + Codec + Rate) — identical in both modes.
 function trackTailCells(t) {
   return `
       <td class="tdur muted">${escapeHtml(t.length || "")}</td>
+      <td class="tcodec muted">${escapeHtml(t.codec || "")}</td>
       <td class="muted">${escapeHtml(t.bitrate ? t.bitrate + " kbps" : "")}</td>`;
 }
 
