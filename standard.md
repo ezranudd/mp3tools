@@ -109,14 +109,18 @@ All seven tags must be present on every MP3 file:
 
 ## Character Normalization
 
-Tag values and filenames are normalized by replacing typographic quotation marks with their ASCII equivalents:
+Tag values and filenames are normalized (Unicode NFC, then typographic quotation marks and their look-alikes replaced with ASCII equivalents):
 
-| Replace           | With | Examples                  |
-|-------------------|------|---------------------------|
-| Curly apostrophes | `'`  | `'` `'` `‚` `‛`          |
-| Curly quotes      | `"`  | `"` `"` `„` `‟`          |
+| Replace                      | With | Characters                                   |
+|------------------------------|------|----------------------------------------------|
+| Curly apostrophes            | `'`  | `‘` `’` `‚` `‛` (U+2018–U+201B)              |
+| Curly quotes                 | `"`  | `“` `”` `„` `‟` (U+201C–U+201F)              |
+| Apostrophe look-alikes       | `'`  | `ʼ` (U+02BC) `´` (U+00B4) `′` (U+2032) `＇` (U+FF07) |
+| Quote look-alikes            | `"`  | `″` (U+2033) `＂` (U+FF02)                   |
 
-This table is duplicated in `standardize.py`, `audit.py`, `browse.py`, and `import_tracks.py`. Keep all four in sync when modifying.
+Example: `It’s My Way / I Can’t Stop Loving You` → `It's My Way / I Can't Stop Loving You`.
+
+The table lives once in `chars.py` (`CHAR_REPLACEMENTS`) and is shared by audit, standardize, browse and import (the import preview receives it from the server).
 
 ---
 
@@ -278,6 +282,7 @@ These are stored per-library in `{library_root}/.mp3tools` and control condition
 | `enforce_artist_equals_album_artist` | Enable step 12a |
 | `replace_brackets_with_parentheses` | Enable step 5a |
 | `preserve_replay_gain` | Keep `TXXX:REPLAYGAIN_*` frames during step 4 (default: strip them) |
+| `compute_replay_gain` | Enable step 17 (measure + write ReplayGain 2.0 track/album gain and true peak, −18 LUFS reference) and rescan every album an import touches; implies `preserve_replay_gain`; audit flags albums with missing or inconsistent values. MP3: `TXXX:REPLAYGAIN_{TRACK,ALBUM}_{GAIN,PEAK}` (ID3v2.3, no `RVA2`). Opus: the same `REPLAYGAIN_*` comments plus RFC 7845 `R128_{TRACK,ALBUM}_GAIN`; the Opus header output gain is never modified |
 | `preserve_tcmp` | Keep/set `TCMP=1` during step 4: preserved when already present; written when `Artist ≠ Album Artist` (iTunes compilation support) |
 | `preserve_disc_numbers` | Write `TPOS` on disc merge (step 1); keep per-disc `TRCK` values rather than renumbering sequentially; `TPOS` is also kept by steps 4, 7, and 8 |
 

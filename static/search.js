@@ -89,7 +89,7 @@ function render({ artists, albums, tracks }) {
       });
       close();
       inputEl.blur();
-      gotoView("browse");
+      gotoView("artists");
     };
     const play = row.querySelector("[data-play]");
     if (play) play.onclick = (e) => { e.stopPropagation(); playFrom(row.dataset.album, row.dataset.track); };

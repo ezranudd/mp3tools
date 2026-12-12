@@ -19,13 +19,16 @@ import shutil
 from pathlib import Path
 
 import settings as settings_mod
+import tagio
 from fetch_art import (
     CONFIDENT_MATCH_SCORE,
+    DEFAULT_JPEG_QUALITY,
     fetch_artwork,
-    resize_artwork,
+    normalize_cover_art,
     search_art_sources,
 )
 from chars import (
+    audio_files as _audio_files,
     extract_year as _extract_year,
     normalize as _normalize,
     sanitize as _sanitize,
@@ -73,7 +76,10 @@ def _set_album_artist(tags: ID3, value: str) -> None:
     for key in _ALBUM_ARTIST_KEYS:
         if key != "TPE2" and key in tags:
             del tags[key]
-    tags["TPE2"] = _TPE2(encoding=3, text=value)
+    # encoding=1 (UTF-16): the only non-latin1 encoding valid in ID3v2.3, and
+    # what standardize/import write. (mutagen would downgrade 3→1 on save, but
+    # write the v2.3-native value directly.)
+    tags["TPE2"] = _TPE2(encoding=1, text=value)
 
 
 # ── Node model ────────────────────────────────────────────────────────────────
@@ -101,7 +107,7 @@ class Node:
 # ── Tree construction ─────────────────────────────────────────────────────────
 
 def _mp3s(path: Path) -> list[Path]:
-    return sorted(path.glob("*.mp3"))
+    return _audio_files(path)   # all audio (mp3 + opus), sorted
 
 
 def _subdirs(path: Path) -> list[Path]:
@@ -110,7 +116,80 @@ def _subdirs(path: Path) -> list[Path]:
 
 
 def _make_tracks(mp3s: list[Path], parent: Node) -> list[Node]:
+    """Track nodes for *mp3s* under *parent* (also used by server._apply_album_art)."""
     return [Node(TRACK, mp3.name, mp3, parent=parent) for mp3 in mp3s]
+
+
+# root(str) -> (signature, snapshot). The tree's shape (folders + track
+# filenames) can only change by changing some directory's contents, which bumps
+# that directory's mtime — so a dir-level mtime signature is a complete
+# invalidation key (same pattern as album_stream._CACHE). File *content* edits
+# don't need to invalidate: the tree stores names, not tags.
+_TREE_CACHE: dict[str, tuple[tuple, list]] = {}
+
+
+def _tree_signature(root: Path) -> tuple:
+    """(name, mtime_ns) for root and its first two directory levels — the
+    levels whose listings build_tree reads. Empty tuple = unstat-able (no
+    caching)."""
+    sig: list[tuple[str, int]] = []
+    try:
+        sig.append(("", root.stat().st_mtime_ns))
+        for d1 in root.iterdir():
+            if d1.is_dir() and not d1.name.startswith("."):
+                sig.append((d1.name, d1.stat().st_mtime_ns))
+                for d2 in d1.iterdir():
+                    if d2.is_dir() and not d2.name.startswith("."):
+                        sig.append((f"{d1.name}/{d2.name}", d2.stat().st_mtime_ns))
+    except OSError:
+        return ()
+    return tuple(sorted(sig))
+
+
+def _scan_tree(root: Path) -> list:
+    """Walk the filesystem once, returning the tree as plain data:
+    [(artist_label, artist_path, [(album_label, album_path, [mp3 names])])]."""
+    def albums_of(parent: Path) -> list:
+        out = []
+        for album_dir in _subdirs(parent):
+            mp3s = _mp3s(album_dir)
+            if mp3s:
+                out.append((album_dir.name, str(album_dir),
+                            [p.name for p in mp3s]))
+        return out
+
+    direct = _mp3s(root)
+    if direct:
+        return [(root.name, str(root),
+                 [(root.name, str(root), [p.name for p in direct])])]
+
+    child_dirs = _subdirs(root)
+    if any(_mp3s(d) for d in child_dirs):
+        albums = albums_of(root)
+        return [(root.name, str(root), albums)] if albums else []
+
+    artists = []
+    for artist_dir in child_dirs:
+        albums = albums_of(artist_dir)
+        if albums:
+            artists.append((artist_dir.name, str(artist_dir), albums))
+    return artists
+
+
+def _nodes_from(snapshot: list) -> list[Node]:
+    """Fresh Node objects from a snapshot — callers mutate nodes (labels, tags,
+    expanded), so cached snapshots must never share Node instances."""
+    artists: list[Node] = []
+    for a_label, a_path, albums in snapshot:
+        artist = Node(ARTIST, a_label, Path(a_path))
+        for al_label, al_path, names in albums:
+            album_dir = Path(al_path)
+            album = Node(ALBUM, al_label, album_dir, parent=artist)
+            album.children = [Node(TRACK, name, album_dir / name, parent=album)
+                              for name in names]
+            artist.children.append(album)
+        artists.append(artist)
+    return artists
 
 
 def build_tree(root: Path) -> list[Node]:
@@ -120,41 +199,19 @@ def build_tree(root: Path) -> list[Node]:
     Library root  root/Album Artist/Album/mp3   → 3-level tree
     Album artist dir root/Album/mp3             → 2-level tree
     Album dir     root/mp3                      → 1-level
+
+    The filesystem walk is cached per root behind a dir-mtime signature, so
+    repeated calls (every Browse/search/genre request) don't re-walk an
+    unchanged library.
     """
-    child_dirs = _subdirs(root)
-
-    direct = _mp3s(root)
-    if direct:
-        artist = Node(ARTIST, root.name, root)
-        album  = Node(ALBUM,  root.name, root, parent=artist)
-        album.children = _make_tracks(direct, album)
-        artist.children = [album]
-        return [artist]
-
-    if any(_mp3s(d) for d in child_dirs):
-        artist = Node(ARTIST, root.name, root)
-        for album_dir in child_dirs:
-            mp3s = _mp3s(album_dir)
-            if not mp3s:
-                continue
-            album = Node(ALBUM, album_dir.name, album_dir, parent=artist)
-            album.children = _make_tracks(mp3s, album)
-            artist.children.append(album)
-        return [artist] if artist.children else []
-
-    artists: list[Node] = []
-    for artist_dir in child_dirs:
-        artist = Node(ARTIST, artist_dir.name, artist_dir)
-        for album_dir in _subdirs(artist_dir):
-            mp3s = _mp3s(album_dir)
-            if not mp3s:
-                continue
-            album = Node(ALBUM, album_dir.name, album_dir, parent=artist)
-            album.children = _make_tracks(mp3s, album)
-            artist.children.append(album)
-        if artist.children:
-            artists.append(artist)
-    return artists
+    key = str(root)
+    sig = _tree_signature(root)
+    cached = _TREE_CACHE.get(key)
+    if not (sig and cached and cached[0] == sig):
+        cached = (sig, _scan_tree(root))
+        if sig:
+            _TREE_CACHE[key] = cached
+    return _nodes_from(cached[1])
 
 
 # ── Tag I/O ───────────────────────────────────────────────────────────────────
@@ -166,7 +223,60 @@ def _fmt_dur(seconds: float | None) -> str:
     return f"{s // 60}:{s % 60:02d}"
 
 
+# path(str) -> ((mtime_ns, size), tags). Tag reads dominate the album-grid and
+# genre endpoints (first track of every album per request); a stat-signature
+# cache turns repeat visits into one stat() per file.
+_TAG_CACHE: dict[str, tuple[tuple[int, int], dict[str, str]]] = {}
+
+
 def _read_tags(path: Path) -> dict[str, str]:
+    try:
+        st = path.stat()
+    except OSError:
+        return {}
+    sig = (st.st_mtime_ns, st.st_size)
+    cached = _TAG_CACHE.get(str(path))
+    if cached and cached[0] == sig:
+        return dict(cached[1])          # copy: callers may mutate
+    tags = _read_tags_uncached(path)
+    if tags:
+        _TAG_CACHE[str(path)] = (sig, dict(tags))
+    return tags
+
+
+def _read_tags_via_tagio(path: Path) -> dict[str, str]:
+    """Friendly-key tag dict for a non-MP3 file (e.g. Opus), via the
+    format-agnostic tagio interface. Same shape the MP3 path returns."""
+    audio = tagio.open_audio(path)
+    if audio is None:
+        return {}
+    try:
+        c = audio.read()
+        info = audio.info()
+        result = {
+            "title":       c.get("title") or "",
+            "artist":      c.get("artist") or "",
+            "albumartist": c.get("album_artist") or "",
+            "album":       c.get("album") or "",
+            "year":        c.get("date") or "",
+            "genre":       c.get("genre") or "",
+            "track":       c.get("track") or "",
+        }
+        br = info.get("bitrate_kbps")
+        ln = info.get("length_sec")
+        if br:
+            result["bitrate"] = str(br)
+        if ln is not None:
+            result["length"] = _fmt_dur(ln)
+            result["length_sec"] = int(ln or 0)
+        return result
+    except Exception:
+        return {}
+
+
+def _read_tags_uncached(path: Path) -> dict[str, str]:
+    if path.suffix.lower() != ".mp3":
+        return _read_tags_via_tagio(path)
     try:
         audio = MP3(path, ID3=lambda *a, **kw: ID3(*a, translate=False, **kw))
         t = _load_id3(path)
@@ -209,7 +319,22 @@ def load_album_tags(album: Node) -> None:
     album.loaded = True
 
 
+# Browse edits address tags by ID3 frame id; this maps them to the canonical
+# tagio keys for non-MP3 formats (TDRC/TYER both carry the year → date).
+_FRAME_TO_CANON = {
+    "TIT2": "title", "TPE1": "artist", "TALB": "album", "TYER": "date",
+    "TDRC": "date", "TCON": "genre", "TRCK": "track", "ALBUMARTIST": "album_artist",
+}
+
+
 def _write_tags(path: Path, updates: dict[str, str]) -> None:
+    if path.suffix.lower() != ".mp3":
+        audio = tagio.open_audio(path)
+        if audio is not None:
+            audio.write({_FRAME_TO_CANON[k]: v for k, v in updates.items()
+                         if k in _FRAME_TO_CANON})
+        _TAG_CACHE.pop(str(path), None)
+        return
     _CLS = {
         "TPE1": _TPE1, "TIT2": _TIT2, "TALB": _TALB,
         "TYER": _TYER, "TDRC": _TDRC, "TCON": _TCON, "TRCK": _TRCK,
@@ -224,8 +349,11 @@ def _write_tags(path: Path, updates: dict[str, str]) -> None:
             continue
         cls = _CLS.get(frame_id)
         if cls:
-            tags[frame_id] = cls(encoding=3, text=value)
+            tags[frame_id] = cls(encoding=1, text=value)
     tags.save(path, v2_version=3, v1=0)
+    # A mutagen re-save can leave size AND (at coarse fs granularity) mtime
+    # unchanged, so the stat signature alone may miss this write.
+    _TAG_CACHE.pop(str(path), None)
 
 
 # ── Public API (stable surface for non-curses consumers, e.g. server.py) ──────
@@ -253,9 +381,10 @@ def album_search_terms(album: Node) -> tuple[str, str]:
 
 
 def apply_art_to_album(album: Node, data: bytes, mime: str,
-                       cover_art: str, cover_art_size: int) -> tuple[int, int]:
+                       cover_art: str, cover_art_size: int,
+                       quality: int = DEFAULT_JPEG_QUALITY) -> tuple[int, int]:
     """Write/embed art for *album*. Returns (updated, errors)."""
-    return _apply_art_to_album(album, data, mime, cover_art, cover_art_size)
+    return _apply_art_to_album(album, data, mime, cover_art, cover_art_size, quality)
 
 
 # ── Visible flat list ─────────────────────────────────────────────────────────
@@ -307,8 +436,9 @@ class PendingEdit:
 
 # ── Edit builders ─────────────────────────────────────────────────────────────
 
-def _new_track_filename(num: int, width: int, artist_s: str, title_s: str) -> str:
-    return f"{str(num).zfill(width)}. {artist_s} - {title_s}.mp3"
+def _new_track_filename(num: int, width: int, artist_s: str, title_s: str,
+                        ext: str = ".mp3") -> str:
+    return f"{str(num).zfill(width)}. {artist_s} - {title_s}{ext}"
 
 
 def _build_artist_rename(artist: Node, raw: str) -> "PendingEdit | None":
@@ -389,7 +519,7 @@ def _build_album_merge(
         load_album_tags(existing_node)
         existing_paths = [tr.path for tr in existing_node.children]
     else:
-        existing_paths = sorted(new_dir.glob("*.mp3"))
+        existing_paths = _audio_files(new_dir)
 
     n_existing = len(existing_paths)
     n_added    = len(album.children)
@@ -409,7 +539,8 @@ def _build_album_merge(
             continue
         artist_s  = _sanitize(track.tags.get("artist", ""))
         title_s   = _sanitize(track.tags.get("title", ""))
-        new_fname = _new_track_filename(i, width, artist_s, title_s)
+        new_fname = _new_track_filename(i, width, artist_s, title_s,
+                                        track.path.suffix.lower())
         new_path  = new_dir / new_fname
         edit.tag_writes.append((track.path, {"TALB": new_title, "TRCK": f"{i}/{new_total}"}))
         if new_path != track.path:
@@ -513,7 +644,7 @@ def _build_track_title(track: Node, raw: str) -> "PendingEdit | None":
     w        = _track_width(album) if album else 2
     artist_s = _sanitize(t.get("artist", ""))
     title_s  = _sanitize(new_title)
-    new_fname = _new_track_filename(num, w, artist_s, title_s)
+    new_fname = _new_track_filename(num, w, artist_s, title_s, track.path.suffix.lower())
     new_path  = track.path.parent / new_fname
     new_label = _track_label({**t, "title": new_title}, new_path.name)
 
@@ -539,7 +670,7 @@ def _build_track_artist(track: Node, raw: str) -> "PendingEdit | None":
     w        = _track_width(album) if album else 2
     artist_s = _sanitize(new_artist)
     title_s  = _sanitize(t.get("title", ""))
-    new_fname = _new_track_filename(num, w, artist_s, title_s)
+    new_fname = _new_track_filename(num, w, artist_s, title_s, track.path.suffix.lower())
     new_path  = track.path.parent / new_fname
     new_label = _track_label({**t, "artist": new_artist}, new_path.name)
 
@@ -725,6 +856,221 @@ def all_genres(root: Path) -> list[dict]:
             for g, n in sorted(counts.items(), key=lambda kv: kv[0].lower())]
 
 
+def library_manifest(root: Path) -> dict:
+    """Flat manifest of every track, for an offline-first native client.
+
+    One entry per mp3 carrying: a stable relative-path id (`rel`), the absolute
+    path (`path`, for the existing /api/track and /api/cover routes), a cheap
+    change token (`sig` = size + mtime, opaque to the client), and the tags
+    needed to build the whole library UI without a per-album round trip. The
+    client diffs `sig` against its last download to sync only what changed —
+    the same signal `sync_library` trusts for device mirroring.
+
+    Built on the cached build_tree + read_tags, so a repeat call after the first
+    walk is cheap. `album_rel` groups tracks into albums client-side."""
+    tracks: list[dict] = []
+    for artist in build_tree(root):
+        for album in artist.children:
+            for tnode in album.children:
+                p = tnode.path
+                try:
+                    st = p.stat()
+                except OSError:
+                    continue
+                tags = read_tags(p)
+                tracks.append({
+                    "rel":         str(p.relative_to(root)),
+                    "path":        str(p),
+                    "album_rel":   str(album.path.relative_to(root)),
+                    "size":        st.st_size,
+                    "sig":         f"{st.st_size}-{st.st_mtime_ns}",
+                    "artist":      tags.get("artist", ""),
+                    "albumartist": tags.get("albumartist", ""),
+                    "album":       tags.get("album", ""),
+                    "title":       tags.get("title", "") or p.stem,
+                    "track":       tags.get("track", ""),
+                    "year":        tags.get("year", ""),
+                    "genre":       tags.get("genre", ""),
+                    "duration":    tags.get("length_sec", 0),
+                    "bitrate":     tags.get("bitrate", ""),
+                })
+    return {"root": str(root), "count": len(tracks), "tracks": tracks}
+
+
+# ── Collections (owner-curated album groups) ──────────────────────────────────
+# Collections live in settings ({root}/.mp3tools/mp3tools.conf) as a list of
+# {"name", "albums": [ref, ...]}; each ref is {"path", "artist", "album", "year"}
+# with *path* relative to the library root. Browsing resolves refs to live album
+# nodes — self-healing a renamed folder via the stored metadata — and returns the
+# same row shape as albums_by_genre() so the Browse grid is reused verbatim.
+
+def _rel_album_path(root: Path, album_path) -> str:
+    """An album folder path relative to *root*, as a POSIX string (portable so a
+    collection survives the library being moved). Falls back to the raw path if
+    it can't be made relative."""
+    p, r = Path(album_path), Path(root)
+    try:
+        return p.relative_to(r).as_posix()
+    except ValueError:
+        try:
+            return p.resolve().relative_to(r.resolve()).as_posix()
+        except ValueError:
+            return p.as_posix()
+
+
+def _album_ref(root: Path, artist: "Node", album: "Node", tags: dict) -> dict:
+    """The stored form of an album reference: its relative path plus the metadata
+    that backs self-heal. Metadata mirrors _album_row() so a healed match agrees
+    with what the grid shows."""
+    return {
+        "path":   _rel_album_path(root, album.path),
+        "artist": tags.get("albumartist") or tags.get("artist") or artist.label,
+        "album":  tags.get("album") or album.label,
+        "year":   tags.get("year", ""),
+    }
+
+
+def _ck(s: str | None) -> str:
+    return (s or "").strip().lower()
+
+
+def _album_entries(root: Path):
+    """One build_tree() pass → (entries, by_path). *entries* is a list of
+    (artist, album, tags) for every non-empty album (tags from the first track,
+    as everywhere); *by_path* indexes them by relative album path."""
+    entries: list[tuple] = []
+    by_path: dict[str, tuple] = {}
+    for artist in build_tree(root):
+        for album in artist.children:
+            if not album.children:
+                continue
+            tags = read_tags(album.children[0].path)
+            entry = (artist, album, tags)
+            entries.append(entry)
+            by_path[_rel_album_path(root, album.path)] = entry
+    return entries, by_path
+
+
+def _match_ref(entries: list, ref: dict):
+    """Find the album entry matching a ref's stored artist/album/year (the
+    self-heal fallback when its path no longer resolves)."""
+    want = (_ck(ref.get("artist")), _ck(ref.get("album")), _ck(ref.get("year")))
+    for artist, album, tags in entries:
+        got = (_ck(tags.get("albumartist") or tags.get("artist") or artist.label),
+               _ck(tags.get("album") or album.label),
+               _ck(tags.get("year")))
+        if got == want:
+            return (artist, album, tags)
+    return None
+
+
+def _find_collection(cfg: dict, name: str) -> dict | None:
+    key = _ck(name)
+    for coll in cfg.get("collections", []):
+        if _ck(coll.get("name")) == key:
+            return coll
+    return None
+
+
+def all_collections(root: Path, cfg: dict) -> list[dict]:
+    """Every collection with its resolvable-album count, sorted A-Z by name. The
+    count reflects only albums that currently resolve (by path or metadata), so a
+    stale reference doesn't inflate it."""
+    entries, by_path = _album_entries(root)
+    out: list[dict] = []
+    for coll in cfg.get("collections", []):
+        count = sum(1 for ref in coll.get("albums", [])
+                    if ref["path"] in by_path or _match_ref(entries, ref) is not None)
+        out.append({"name": coll["name"], "count": count})
+    out.sort(key=lambda c: c["name"].lower())
+    return out
+
+
+def collection_albums(root: Path, cfg: dict, name: str) -> tuple[list[dict], bool]:
+    """Album rows for a collection in stored order, plus a *changed* flag. Refs
+    whose folder was renamed are self-healed (matched by metadata, their stored
+    path rewritten in *cfg* so the caller can persist); refs that resolve to
+    nothing are skipped. Rows share the albums_by_genre() shape."""
+    coll = _find_collection(cfg, name)
+    if coll is None:
+        return [], False
+    entries, by_path = _album_entries(root)
+    rows: list[dict] = []
+    changed = False
+    for ref in coll["albums"]:
+        entry = by_path.get(ref["path"])
+        if entry is None:
+            entry = _match_ref(entries, ref)
+            if entry is not None:
+                ref["path"] = _rel_album_path(root, entry[1].path)
+                changed = True
+        if entry is None:
+            continue
+        artist, album, tags = entry
+        rows.append(_album_row(artist, album, tags))
+    return rows, changed
+
+
+def create_collection(cfg: dict, name: str) -> dict:
+    name = name.strip()
+    if not name:
+        raise ValueError("collection name required")
+    cfg.setdefault("collections", [])
+    if _find_collection(cfg, name) is not None:
+        raise ValueError(f"a collection named {name!r} already exists")
+    cfg["collections"].append({"name": name, "albums": []})
+    return cfg
+
+
+def rename_collection(cfg: dict, old: str, new: str) -> dict:
+    new = new.strip()
+    if not new:
+        raise ValueError("collection name required")
+    coll = _find_collection(cfg, old)
+    if coll is None:
+        raise ValueError(f"no collection named {old!r}")
+    clash = _find_collection(cfg, new)
+    if clash is not None and clash is not coll:
+        raise ValueError(f"a collection named {new!r} already exists")
+    coll["name"] = new
+    return cfg
+
+
+def delete_collection(cfg: dict, name: str) -> dict:
+    coll = _find_collection(cfg, name)
+    if coll is None:
+        raise ValueError(f"no collection named {name!r}")
+    cfg["collections"].remove(coll)
+    return cfg
+
+
+def add_to_collection(root: Path, cfg: dict, name: str, album_path) -> dict:
+    """Add the album at *album_path* (absolute) to a collection. Idempotent —
+    re-adding the same album is a no-op."""
+    coll = _find_collection(cfg, name)
+    if coll is None:
+        raise ValueError(f"no collection named {name!r}")
+    node = find_node(root, Path(album_path))
+    if node is None or node.kind != ALBUM or not node.children:
+        raise ValueError("album not found")
+    rel = _rel_album_path(root, node.path)
+    if any(ref["path"] == rel for ref in coll["albums"]):
+        return cfg
+    tags = read_tags(node.children[0].path)
+    coll["albums"].append(_album_ref(root, node.parent, node, tags))
+    return cfg
+
+
+def remove_from_collection(root: Path, cfg: dict, name: str, album_path) -> dict:
+    """Remove the album at *album_path* from a collection (no-op if absent)."""
+    coll = _find_collection(cfg, name)
+    if coll is None:
+        raise ValueError(f"no collection named {name!r}")
+    rel = _rel_album_path(root, album_path)
+    coll["albums"] = [ref for ref in coll["albums"] if ref["path"] != rel]
+    return cfg
+
+
 def merge_genres(root: Path, src: str, dst: str) -> tuple[bool, str, int]:
     """Re-tag every album whose genre is *src* to *dst* (case-insensitive match).
 
@@ -768,16 +1114,27 @@ def build_edit(root: Path, node_path: Path, op: str, value: str) -> "PendingEdit
     return builder(node, value)
 
 
+def invalidate_caches() -> None:
+    """Drop the tree/tag caches. The mtime signatures already invalidate on any
+    filesystem change; this is a belt-and-braces hook for the app's own mutation
+    paths so an edit is never masked by timestamp granularity."""
+    _TREE_CACHE.clear()
+    _TAG_CACHE.clear()
+
+
 def apply_edits(edits: "list[PendingEdit]") -> tuple[bool, str]:
     """Apply a list of PendingEdits to disk. Returns (ok, error_string)."""
-    return _apply_pending(edits)
+    try:
+        return _apply_pending(edits)
+    finally:
+        invalidate_caches()
 
 
 def reorder_album(album_dir: Path, ordered_paths: "list[Path]") -> tuple[bool, str]:
     """Renumber an album's tracks to the given order: write TRCK = i/N and rename
     files to 'NN. Artist - Title.mp3'. Two-phase rename (via temp names) so reorders
     that swap numbers don't collide. Returns (ok, error_string)."""
-    current = sorted(album_dir.glob("*.mp3"))
+    current = _audio_files(album_dir)
     ordered = [Path(p) for p in ordered_paths]
     if set(ordered) != set(current):
         return False, "track set does not match the album"
@@ -792,7 +1149,8 @@ def reorder_album(album_dir: Path, ordered_paths: "list[Path]") -> tuple[bool, s
         tags = read_tags(path) or {}
         artist_s = _sanitize(tags.get("artist", ""))
         title_s = _sanitize(tags.get("title", "") or path.stem)
-        final = album_dir / _new_track_filename(i, width, artist_s, title_s)
+        final = album_dir / _new_track_filename(i, width, artist_s, title_s,
+                                                path.suffix.lower())
         try:
             _write_tags(path, {"TRCK": f"{str(i).zfill(width)}/{n}"})
         except Exception as exc:
@@ -812,6 +1170,8 @@ def reorder_album(album_dir: Path, ordered_paths: "list[Path]") -> tuple[bool, s
                 tmp.rename(final)
     except Exception as exc:
         errors.append(f"rename: {exc}")
+    finally:
+        invalidate_caches()
 
     return (not errors), "  |  ".join(errors)
 
@@ -850,9 +1210,10 @@ def _album_search_terms(node: Node) -> tuple[str, str]:
 
 
 def _apply_art_to_album(album: Node, data: bytes, mime: str,
-                         cover_art: str, cover_art_size: int) -> tuple[int, int]:
+                         cover_art: str, cover_art_size: int,
+                         quality: int = DEFAULT_JPEG_QUALITY) -> tuple[int, int]:
     """Write/embed art for *album*. Returns (updated, errors)."""
-    data, mime = resize_artwork(data, mime, cover_art_size)
+    data, mime = normalize_cover_art(data, mime, cover_art_size, quality)
     updated = errors = 0
 
     if cover_art in ("folder", "both"):
@@ -870,11 +1231,13 @@ def _apply_art_to_album(album: Node, data: bytes, mime: str,
             errors += 1
 
     if cover_art in ("embed", "both"):
-        for mp3 in sorted(album.path.glob("*.mp3")):
+        for track in _audio_files(album.path):
             try:
-                tags = _load_id3(mp3)
-                tags["APIC:"] = _APIC(encoding=3, mime=mime, type=3, desc="", data=data)
-                tags.save(mp3, v2_version=3, v1=0)
+                audio = tagio.open_audio(track)
+                if audio is None:
+                    errors += 1
+                    continue
+                audio.set_cover(data, mime)
                 updated += 1
             except Exception:
                 errors += 1
@@ -897,21 +1260,12 @@ def _remove_art_from_album(album: Node, mode: str) -> tuple[int, int]:
                 errors += 1
 
     if mode in ("embed", "both"):
-        for mp3 in sorted(album.path.glob("*.mp3")):
+        for track in _audio_files(album.path):
             try:
-                tags = _load_id3(mp3)
-            except ID3NoHeaderError:
-                continue
-            except Exception:
-                errors += 1
-                continue
-
-            if not tags.getall("APIC"):
-                continue
-
-            try:
-                tags.delall("APIC")
-                tags.save(mp3, v2_version=3, v1=0)
+                audio = tagio.open_audio(track)
+                if audio is None or not audio.has_cover():
+                    continue
+                audio.remove_cover()
                 removed += 1
             except Exception:
                 errors += 1

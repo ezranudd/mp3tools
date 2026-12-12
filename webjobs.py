@@ -22,6 +22,8 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from chars import CHAR_REPLACEMENTS
+import encoding
 import settings as settings_mod
 
 _MAX_LOG_LINES = 5000
@@ -56,7 +58,9 @@ class _Prompt:
     options: list[dict] | None = None           # [{key,label}, ...] for choice
     entries: list | None = None                 # serialized rows for preview
     has_lossless: bool = False
-    default_bitrate: int = 320                   # preview: default lossless→MP3 bitrate
+    default_profile: str = encoding.DEFAULT_PROFILE   # preview: default encode profile
+    profiles: list | None = None                # preview: the profile registry for the UI
+    char_map: dict | None = None                # preview: chars.CHAR_REPLACEMENTS (live-normalize edits)
     event: threading.Event = field(default_factory=threading.Event)
     response: object | None = None
 
@@ -67,7 +71,9 @@ class _Prompt:
             "options": self.options or [],
             "entries": self.entries or [],
             "has_lossless": self.has_lossless,
-            "default_bitrate": self.default_bitrate,
+            "default_profile": self.default_profile,
+            "profiles": self.profiles or [],
+            "char_map": self.char_map or {},
         }
 
 
@@ -140,12 +146,23 @@ class Job:
         if self.cancelled:
             return False
         rows = _serialize_entries(entries, getattr(self, "library_root", None))
-        res = self._ask(_Prompt(kind="preview", entries=rows, has_lossless=bool(has_lossless),
-                                default_bitrate=getattr(self, "import_bitrate", 320)))
-        if not isinstance(res, dict):
-            return bool(res)
+        res = self.ask_preview(rows, has_lossless)
         _apply_entry_edits(entries, res.get("entries"))
         return bool(res.get("proceed"))
+
+    def ask_preview(self, rows, has_lossless) -> dict:
+        """Emit the graphical import-preview prompt and return the raw response
+        ``{proceed, entries}``. Unlike preview_fn (which applies edits and returns a
+        bool), the caller gets the edited rows back — the CD rip replays them onto
+        the freshly-ripped files after the disc is read."""
+        if self.cancelled:
+            return {"proceed": False}
+        res = self._ask(_Prompt(
+            kind="preview", entries=rows, has_lossless=bool(has_lossless),
+            default_profile=getattr(self, "import_profile", encoding.DEFAULT_PROFILE),
+            profiles=encoding.profiles_json(),
+            char_map=dict(CHAR_REPLACEMENTS)))
+        return res if isinstance(res, dict) else {"proceed": bool(res)}
 
     def import_progress(self, done: int, total: int, fraction: float) -> None:
         """Whole-import progress for the determinate bar + a header ETA.
@@ -228,13 +245,43 @@ class _Capture:
 # ── entry (import preview) serialization ──────────────────────────────────────
 
 def _dest_exists(root, td) -> bool:
-    """Would this entry's tag-derived destination album already exist in the library?"""
+    """Would this entry's tag-derived destination album already exist in the library?
+    Matches any audio format (mp3 + opus), so a second CD merged into an Opus album
+    is flagged as a conflict/merge in the preview."""
     if root is None or not (td.get("ALBUMARTIST") and td.get("YEAR") and td.get("TALB")):
         return False
     from import_tracks import sanitize_name
+    import tagio
     dest = Path(root) / sanitize_name(td["ALBUMARTIST"]) / \
         sanitize_name(f"{td['YEAR']} - {td['TALB']}")
-    return dest.is_dir() and any(dest.glob("*.mp3"))
+    return dest.is_dir() and any(p.is_file() and p.suffix.lower() in tagio.AUDIO_EXTENSIONS
+                                 for p in dest.iterdir())
+
+
+def _rip_preview_entries(meta: dict | None, total: int):
+    """Build synthetic import entries from disc metadata for the *pre-rip* preview.
+    One (pseudo-path, tagdict) per track — marked lossless (.flac) so the review
+    shows the encode-profile picker, exactly like a real lossless import."""
+    from pathlib import Path
+    from chars import normalize
+    meta = meta or {}
+    titles = meta.get("tracks", []) or []
+    # Disc metadata (MusicBrainz especially) uses typographic apostrophes; show the
+    # review already normalized, exactly as import_tracks will write it.
+    artist = normalize(meta.get("artist", "") or "")
+    entries = []
+    for n in range(1, total + 1):
+        td = {
+            "TRCK": str(n),
+            "TIT2": normalize(titles[n - 1] or "") if n <= len(titles) else "",
+            "TPE1": artist,
+            "ALBUMARTIST": artist,
+            "TALB": normalize(meta.get("album", "") or ""),
+            "TCON": normalize(meta.get("genre", "") or ""),
+            "YEAR": meta.get("year", ""),
+        }
+        entries.append((Path(f"track{n:02d}.flac"), td))
+    return entries
 
 
 def _serialize_entries(entries, root=None) -> list[dict]:
@@ -262,8 +309,9 @@ def _serialize_entries(entries, root=None) -> list[dict]:
 
 def _apply_entry_edits(entries, edited) -> None:
     """Apply browser-edited fields back onto the in-place (Path, tagdict) list.
-    Tags map to ID3 frames; bitrate/art/conflict ride in private (underscore) keys
-    that import_tracks consumes (lossless bitrate, cover choice, conflict add/skip)."""
+    Tags map to ID3 frames; profile/art/conflict/skip ride in private (underscore)
+    keys that import_tracks consumes (encode profile, cover choice, conflict
+    add/skip, and an explicit user-requested album skip)."""
     if not edited:
         return
     rows = [row for row in edited if isinstance(row, dict)]
@@ -280,19 +328,20 @@ def _apply_entry_edits(entries, edited) -> None:
         for key, frame in field_map.items():
             if key in row:
                 td[frame] = row[key]
-        if row.get("bitrate"):
-            try:
-                td["_LOSSLESS_BITRATE"] = int(row["bitrate"])
-            except (TypeError, ValueError):
-                pass
+        if row.get("profile") and encoding.is_valid(row["profile"]):
+            td["_ENCODE_PROFILE"] = row["profile"]
         if row.get("art_file"):
             td["_ART_FILE"] = row["art_file"]
         elif row.get("art_none"):
             td["_ART_NONE"] = True
         elif row.get("art_url"):
             td["_ART_URL"] = row["art_url"]
+            if row.get("art_thumb") and row["art_thumb"] != row["art_url"]:
+                td["_ART_THUMB"] = row["art_thumb"]   # smaller fallback download
         if row.get("conflict") in ("add", "skip"):
             td["_CONFLICT"] = row["conflict"]
+        if row.get("skip") is True:
+            td["_SKIP_IMPORT"] = True
 
 
 # ── Runners ───────────────────────────────────────────────────────────────────
@@ -315,10 +364,12 @@ def _run_standardize(job: Job, params: dict) -> None:
     cfg = settings_mod.load(root)
     cover_art = cfg.get("cover_art", "folder")
     cover_art_size = cfg.get("cover_art_embed_size", 500)
+    cover_art_quality = cfg.get("cover_art_jpeg_quality", 92)
     fetch_art_online = cfg.get("fetch_art_online", False)
     enforce_artist = cfg.get("enforce_artist_equals_album_artist", False)
     replace_brackets = cfg.get("replace_brackets_with_parentheses", False)
-    preserve_replay_gain = cfg.get("preserve_replay_gain", False)
+    compute_replay_gain = cfg.get("compute_replay_gain", False)
+    preserve_replay_gain = cfg.get("preserve_replay_gain", False) or compute_replay_gain
     preserve_tcmp = cfg.get("preserve_tcmp", False)
     preserve_disc_numbers = cfg.get("preserve_disc_numbers", False)
     preserve_gapless = cfg.get("preserve_gapless", False)
@@ -339,11 +390,14 @@ def _run_standardize(job: Job, params: dict) -> None:
         total_phases += 1
     if fetch_art_online:
         total_phases += 1
+    if compute_replay_gain:
+        total_phases += 1
     done_phases = 0
 
     job.set_progress("Convert lossless files", percent=int(done_phases / total_phases * 100))
     job.add_sep("Step 0: Convert lossless files")
-    step_convert_lossless(root, dry_run, ask_choice=ac)
+    step_convert_lossless(root, dry_run, ask_choice=ac,
+                          profile=cfg.get("import_profile", encoding.DEFAULT_PROFILE))
     done_phases += 1
 
     for idx, fn in enumerate(std.STEPS, 1):
@@ -386,7 +440,8 @@ def _run_standardize(job: Job, params: dict) -> None:
         job.set_progress("Embed cover art", percent=int(done_phases / total_phases * 100))
         job.add_sep("Step 15: Embed cover art")
         std.step_embed_cover_art(root, dry_run, max_size=cover_art_size,
-                                 delete_covers=(cover_art == "embed"))
+                                 delete_covers=(cover_art == "embed"),
+                                 quality=cover_art_quality)
         done_phases += 1
 
     if fetch_art_online and not job.cancelled:
@@ -394,7 +449,14 @@ def _run_standardize(job: Job, params: dict) -> None:
                          percent=int(done_phases / total_phases * 100))
         job.add_sep("Step 16: Fetch missing album art online")
         std.step_fetch_missing_art(root, dry_run, settings=cfg,
-                                   cover_art=cover_art, max_size=cover_art_size)
+                                   cover_art=cover_art, max_size=cover_art_size,
+                                   quality=cover_art_quality)
+        done_phases += 1
+
+    if compute_replay_gain and not job.cancelled:
+        job.set_progress("Compute ReplayGain", percent=int(done_phases / total_phases * 100))
+        job.add_sep("Step 17: Compute ReplayGain")
+        std.step_replay_gain(root, dry_run, cancelled=lambda: job.cancelled)
         done_phases += 1
 
     print("\nDone.")
@@ -407,9 +469,9 @@ def _run_import(job: Job, params: dict) -> None:
     source = Path(params["source"])
     dry_run = bool(params.get("dry_run", False))
     cfg = settings_mod.load(root)
-    # Used by preview_fn to compute conflicts and the default lossless bitrate.
+    # Used by preview_fn to compute conflicts and the default encode profile.
     job.library_root = root
-    job.import_bitrate = cfg.get("import_bitrate", 320)
+    job.import_profile = cfg.get("import_profile", encoding.DEFAULT_PROFILE)
 
     try:
         import_tracks(
@@ -417,6 +479,7 @@ def _run_import(job: Job, params: dict) -> None:
             cover_art=cfg.get("cover_art", "folder"),
             cover_art_size=cfg.get("cover_art_embed_size", 500),
             settings=cfg,
+            cover_art_quality=cfg.get("cover_art_jpeg_quality", 92),
             preview_fn=job.preview_fn,   # all editing is graphical; no text/choice prompts
             overall=job.import_progress,  # total-progress bar + ETA (not per-file)
         )
@@ -429,8 +492,9 @@ def _run_import(job: Job, params: dict) -> None:
 
 
 def _run_rip(job: Job, params: dict) -> None:
-    """Rip the CD in `device` to a temp dir, then hand off to the import flow —
-    the headless equivalent of the TUI's RipCDView → _CDImportView (tui.py:997)."""
+    """Read the disc, let the user review/edit metadata *before* ripping, then rip
+    (with real per-track progress) and import — applying the pre-approved edits so
+    there's no second review after the long rip."""
     import shutil
     import tempfile
 
@@ -441,30 +505,66 @@ def _run_rip(job: Job, params: dict) -> None:
     device = params["device"]
     dry_run = bool(params.get("dry_run", False))
     cfg = settings_mod.load(root)
-    # Used by preview_fn to compute conflicts and the default lossless bitrate.
+    # Used by the preview to compute conflicts and the default encode profile.
     job.library_root = root
-    job.import_bitrate = cfg.get("import_bitrate", 320)
+    job.import_profile = cfg.get("import_profile", encoding.DEFAULT_PROFILE)
+
+    # ── Phase 1: read the disc (fast) — TOC + online/CD-Text metadata ─────────
+    job.set_progress("Reading disc…")
+    meta, total, track_lengths = rip_cd.read_disc(device, log_fn=job.append_log)
+    if total <= 0:
+        job.append_log("ERROR: could not read the disc (is one inserted?).")
+        raise RuntimeError("Could not read the disc")
+
+    # ── Phase 2: review/edit metadata BEFORE committing to the rip ───────────
+    job.set_progress("Review metadata")
+    prev_entries = _rip_preview_entries(meta, total)
+    rows = _serialize_entries(prev_entries, root)
+    res = job.ask_preview(rows, has_lossless=True)
+    if job.cancelled or not res.get("proceed"):
+        job.append_log("Cancelled before ripping — the disc was not read.")
+        return
+    approved = res.get("entries") or []
+    approved_rows = [row for row in approved if isinstance(row, dict)]
+    if approved_rows and all(row.get("skip") is True for row in approved_rows):
+        job.append_log("No albums selected; nothing to rip.")
+        return
+
+    # Replay the approved edits onto the freshly-ripped files (same track order),
+    # then proceed without a second review. Guarantee a profile so no entry is
+    # dropped by import's post-preview lossless filter.
+    def _replay(entries, has_lossless) -> bool:
+        _apply_entry_edits(entries, approved)
+        for _p, td in entries:
+            if td.get("_ENCODE_PROFILE") is None:
+                td["_ENCODE_PROFILE"] = job.import_profile
+        return True
 
     rip_dir = Path(tempfile.mkdtemp(prefix="mp3tools_rip_"))
     ripped = False
     try:
-        # rip_cd.rip() reports sector progress (0-100) for the *current* track;
-        # turn that into an overall fraction so the bar advances monotonically,
-        # and attach an ETA. Shown as e.g. "Track 4/11 · 38% · ETA 2:14".
+        # rip_cd.rip() reports track-level progress in two phases (rip → convert);
+        # map each onto its half of the bar so it advances monotonically 0→100%,
+        # with an ETA. Shown as e.g. "Ripping track 4/11 · 18% · ETA 2:14".
         rip_started: float | None = None
 
-        def progress_fn(track: int, total: int, pct: int) -> None:
+        def progress_fn(done: float, total_t: int, phase: str) -> None:
             nonlocal rip_started
-            if pct <= 0:
-                return
             if rip_started is None:
                 rip_started = time.monotonic()
-            frac = ((track - 1) + pct / 100.0) / max(1, total)
-            overall = int(frac * 100)
+            seg = done / max(1, total_t)
+            frac = min(1.0, max(0.0, seg * 0.5 + (0.5 if phase == "convert" else 0.0)))
+            n = min(total_t, int(done) + 1)
+            verb = "Converting" if phase == "convert" else "Ripping"
             eta = _eta(frac, 1.0, time.monotonic() - rip_started)
-            job.set_progress(f"Track {track}/{total} · {overall}%{eta}", percent=overall)
+            job.set_progress(f"{verb} track {n}/{total_t} · {int(frac * 100)}%{eta}",
+                             percent=int(frac * 100))
 
+        # Reuse the metadata/TOC already read (skips a second lookup); the approved
+        # tags are (re)written at import time via _replay, so stub tags don't matter.
+        job.add_sep("Ripping disc")
         ripped = rip_cd.rip(device, rip_dir,
+                            meta=meta, track_lengths=track_lengths,
                             log_fn=job.append_log,
                             progress_fn=progress_fn,
                             cancel_event=job.cancel_event)
@@ -478,7 +578,8 @@ def _run_rip(job: Job, params: dict) -> None:
             cover_art=cfg.get("cover_art", "folder"),
             cover_art_size=cfg.get("cover_art_embed_size", 500),
             settings=cfg,
-            preview_fn=job.preview_fn,   # all editing is graphical; no text/choice prompts
+            cover_art_quality=cfg.get("cover_art_jpeg_quality", 92),
+            preview_fn=_replay,          # apply the pre-rip edits; no second review
             overall=job.import_progress,  # total-progress bar + ETA (not per-file)
         )
         print("\nDone.")
@@ -584,6 +685,14 @@ class JobManager:
                 job.state = "error"
             finally:
                 job.set_progress("")
+                # Jobs rewrite tags/files behind browse's back; a mutagen
+                # re-save can slip past the stat signatures (unchanged size +
+                # coarse mtime), so drop the caches wholesale.
+                try:
+                    import browse
+                    browse.invalidate_caches()
+                except Exception:
+                    pass
                 if job.state != "error":
                     job.state = "done"
 

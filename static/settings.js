@@ -7,6 +7,7 @@ const BOOLS = [
   ["enforce_artist_equals_album_artist", "Enforce Artist = Album Artist"],
   ["replace_brackets_with_parentheses", "Replace [] with () in titles"],
   ["preserve_replay_gain", "Preserve replay gain tags"],
+  ["compute_replay_gain", "Compute ReplayGain (Standardize step 17 + every import)"],
   ["preserve_tcmp", "Preserve iTunes compilation flag"],
   ["preserve_disc_numbers", "Preserve disc numbers on merge"],
   ["preserve_gapless", "Preserve gapless tags (iTunSMPB/iTunPGAP)"],
@@ -43,6 +44,24 @@ export async function show(el) {
 function checkbox(key, label, checked) {
   return `<div class="field"><label>${escapeHtml(label)}</label>
     <input type="checkbox" class="toggle" data-bool="${escapeAttr(key)}" ${checked ? "checked" : ""}></div>`;
+}
+
+const FMT_GROUP = { opus: "Opus", mp3: "MP3" };
+
+// <select id="import_profile"> grouped by format (Opus, then MP3), from the
+// server-provided registry (cfg.encoding_profiles), preselecting `selected`.
+function profileSelect(profiles, selected) {
+  const groups = [];
+  for (const p of profiles) {
+    let g = groups.find(x => x.fmt === p.fmt);
+    if (!g) { g = { fmt: p.fmt, items: [] }; groups.push(g); }
+    g.items.push(p);
+  }
+  const opts = groups.map(g =>
+    `<optgroup label="${FMT_GROUP[g.fmt] || g.fmt}">${g.items.map(p =>
+      `<option value="${p.id}" ${p.id === selected ? "selected" : ""}>${escapeHtml(p.label)}</option>`
+    ).join("")}</optgroup>`).join("");
+  return `<select id="import_profile" style="width:280px">${opts}</select>`;
 }
 
 // Accent-color picker: preset swatches + a native custom-color swatch.
@@ -96,10 +115,17 @@ function render() {
         `<label class="field" style="cursor:pointer"><input type="radio" name="cover_art" value="${v}" ${v === ca ? "checked" : ""}> ${v}</label>`).join("")}
       <div class="field"><label>Max embed size (px, 0 = no resize)</label>
         <input type="number" id="ca_size" value="${escapeAttr(cfg.cover_art_embed_size ?? 500)}" style="width:100px"></div>
+      <div class="field"><label>JPEG quality (baseline, universally compatible)</label>
+        <select id="ca_quality" style="width:160px">
+          ${[[88, "88 (smaller files)"], [92, "92 (balanced)"], [95, "95 (high quality)"]].map(([v, l]) =>
+            `<option value="${v}" ${(cfg.cover_art_jpeg_quality ?? 92) === v ? "selected" : ""}>${l}</option>`).join("")}
+        </select></div>
     </div>
 
     <div class="card"><h4>Standardize / Import</h4>
       ${BOOLS.map(([k, l]) => checkbox(k, l, cfg[k])).join("")}
+      <div class="field"><label>Default import format / bitrate (lossless → lossy)</label>
+        ${profileSelect(cfg.encoding_profiles || [], cfg.import_profile || "opus-128")}</div>
     </div>
 
     <div class="card"><h4>Artwork sources</h4>
@@ -201,6 +227,7 @@ async function save() {
   const body = {
     cover_art: container.querySelector('input[name="cover_art"]:checked').value,
     cover_art_embed_size: Math.max(0, parseInt(container.querySelector("#ca_size").value, 10) || 0),
+    cover_art_jpeg_quality: parseInt(container.querySelector("#ca_quality").value, 10) || 92,
     art_sources: {},
     theaudiodb_api_key: container.querySelector("#adb_key").value.trim(),
     discogs_token: container.querySelector("#dgs_token").value.trim(),
@@ -209,6 +236,7 @@ async function save() {
     background_fit: container.querySelector("#bg_fit").value,
     background_readable: container.querySelector("#bg_readable").checked,
     theme_accent_color: selectedAccent,
+    import_profile: container.querySelector("#import_profile").value,
   };
   container.querySelectorAll("[data-bool]").forEach(c => body[c.dataset.bool] = c.checked);
   container.querySelectorAll("[data-src]").forEach(c => body.art_sources[c.dataset.src] = c.checked);

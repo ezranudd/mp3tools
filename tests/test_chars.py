@@ -31,11 +31,28 @@ SANITIZERS = [
 
 
 def test_char_replacements_table():
-    # Exactly the eight Unicode quotation marks U+2018–U+201F, mapped to ASCII.
-    assert set(CHAR_REPLACEMENTS) == {chr(c) for c in range(0x2018, 0x2020)}
+    # The eight Unicode quotation marks U+2018–U+201F, plus apostrophe/quote
+    # look-alikes, all mapped to ASCII.
+    lookalikes = {"\u02bc": "'", "\u00b4": "'", "\u2032": "'", "\u2033": '"',
+                  "\uff07": "'", "\uff02": '"'}
+    quotes = {chr(c) for c in range(0x2018, 0x2020)}
+    assert set(CHAR_REPLACEMENTS) == quotes | set(lookalikes)
     assert set(CHAR_REPLACEMENTS.values()) == {"'", '"'}
     assert all(CHAR_REPLACEMENTS[chr(c)] == "'" for c in range(0x2018, 0x201C))
     assert all(CHAR_REPLACEMENTS[chr(c)] == '"' for c in range(0x201C, 0x2020))
+    assert all(CHAR_REPLACEMENTS[k] == v for k, v in lookalikes.items())
+    assert "\u02bb" not in CHAR_REPLACEMENTS     # ʻokina is a letter, not a quote
+
+
+@pytest.mark.parametrize("raw", [
+    "It\u2019s My Way / This Time / I Can\u2019t Stop Loving You (studio jam)",
+    "It\u02bcs My Way / This Time / I Can\u02bct Stop Loving You (studio jam)",
+    "It\u00b4s My Way / This Time / I Can\u00b4t Stop Loving You (studio jam)",
+    "It\uff07s My Way / This Time / I Can\uff07t Stop Loving You (studio jam)",
+])
+def test_apostrophe_variants_normalize(raw):
+    assert chars.normalize(raw) == (
+        "It's My Way / This Time / I Can't Stop Loving You (studio jam)")
 
 
 @pytest.mark.parametrize("fn", NORMALIZERS)

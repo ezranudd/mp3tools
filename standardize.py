@@ -22,6 +22,7 @@ Steps
   13. Remove non-MP3 files; keep exactly one cover image named cover.*
   14. Embed folder cover art into tracks when configured
   15. Fetch missing album art online when enabled, or when explicitly selected
+  17. Compute ReplayGain (track + album) when enabled, or when explicitly selected
 
 Usage
   python standardize.py ~/Music                 # full library
@@ -38,7 +39,10 @@ from pathlib import Path
 
 import settings as settings_mod
 from convert_lossless import step_convert_lossless
+from fetch_art import DEFAULT_JPEG_QUALITY, normalize_cover_art
 from chars import (
+    AUDIO_EXTENSIONS,
+    audio_files,
     extract_year,
     needs_normalization as has_special_chars,
     normalize as normalize_string,
@@ -52,20 +56,23 @@ from mutagen.id3 import (
     TPE2, APIC, TCMP, TPOS,
 )
 
+import replaygain
+import tagio
+# ID3 leaf helpers live in tagio (one home); re-export the historical names so
+# standardize's public contract (tested) is unchanged.
+from tagio import (            # noqa: F401  (re-exported API)
+    ALBUM_ARTIST_KEYS,
+    album_artist_value,
+    load_id3,
+    set_album_artist,
+)
+
 
 # ── Shared constants ──────────────────────────────────────────────────────────
 
 KEEP_TAGS = {"TPE1", "TPE2", "TIT2", "TALB", "TYER", "TCON", "TRCK"}
-# TPE2 is the canonical album artist frame. The TXXX variants are legacy —
-# read them for migration but never write them.
-ALBUM_ARTIST_KEYS = (
-    "TPE2",
-    "TXXX:album artist",
-    "TXXX:ALBUMARTIST",
-    "TXXX:ALBUM ARTIST",
-    "TXXX:AlbumArtist",
-    "TXXX:Album Artist",
-)
+# ALBUM_ARTIST_KEYS + album_artist_value/set_album_artist are re-exported from
+# tagio (imported above). TPE2 canonical; legacy TXXX read but never written.
 
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp"}
 
@@ -100,7 +107,7 @@ def album_folders(root: Path) -> list[Path]:
     """All folders that directly contain at least one MP3."""
     seen = set()
     result = []
-    for mp3 in sorted(root.rglob("*.mp3")):
+    for mp3 in sorted(audio_files(root, recursive=True)):
         p = mp3.parent
         if p not in seen:
             seen.add(p)
@@ -112,26 +119,6 @@ def _header(n: int | str, title: str) -> None:
     print(f"\n{'=' * 60}")
     print(f"Step {n}: {title}")
     print("=" * 60)
-
-
-def load_id3(path: Path) -> ID3:
-    """Load raw ID3 frames without mutagen's v2.4 translation layer."""
-    return ID3(path, translate=False)
-
-
-def album_artist_value(tags: ID3) -> str | None:
-    for key in ALBUM_ARTIST_KEYS:
-        frame = tags.get(key)
-        if frame and hasattr(frame, "text") and frame.text:
-            return str(frame.text[0])
-    return None
-
-
-def set_album_artist(tags: ID3, value: str) -> None:
-    for key in ALBUM_ARTIST_KEYS:
-        if key != "TPE2" and key in tags:
-            del tags[key]
-    tags["TPE2"] = TPE2(encoding=1, text=value)
 
 
 # ── Step 1: Merge disc subfolders ─────────────────────────────────────────────
@@ -156,7 +143,7 @@ def _music_subfolders(parent: Path) -> list[Path]:
          if d.is_dir()
          and not d.name.startswith(".")
          and not _ALBUM_NAME_RE.match(d.name)
-         and any(d.glob("*.mp3"))],
+         and any(audio_files(d))],
         key=_subfolder_sort_key,
     )
 
@@ -165,13 +152,12 @@ def _collect_tracks(folder: Path) -> list[tuple[Path, int]]:
     """(mp3, track-number) for every mp3 directly in *folder*, ordered by track
     number (from TRCK, else a leading filename number, else last) then name."""
     files: list[tuple[Path, int]] = []
-    for mp3 in folder.glob("*.mp3"):
+    for mp3 in audio_files(folder):
         sort_key = 9999
         try:
-            tags = load_id3(mp3)
-            trck = tags.get("TRCK")
+            trck = tagio.open_audio(mp3).read()["track"]
             if trck:
-                n, _ = parse_track(str(trck.text[0]))
+                n, _ = parse_track(str(trck))
                 if n is not None:
                     sort_key = n
         except Exception:
@@ -223,10 +209,9 @@ def _merge_one(album: Path, subfolders: list[Path], dry_run: bool,
     album_titles: list[str] = []
     for mp3, _, _, _, _ in all_mp3s:
         try:
-            tags = load_id3(mp3)
-            talb = tags.get("TALB")
+            talb = tagio.open_audio(mp3).read()["album"]
             if talb:
-                album_titles.append(str(talb.text[0]))
+                album_titles.append(talb)
         except Exception:
             pass
     album_title = Counter(album_titles).most_common(1)[0][0] if album_titles else None
@@ -270,13 +255,12 @@ def _merge_one(album: Path, subfolders: list[Path], dry_run: bool,
         staged: list[tuple[Path, str]] = []   # (temp_path, final_name)
         for idx, (mp3, new_name, trck_val, tpos_val) in enumerate(plan):
             try:
-                tags = load_id3(mp3)
-                tags["TRCK"] = TRCK(encoding=1, text=trck_val)
+                updates = {"track": trck_val}
                 if tpos_val:
-                    tags["TPOS"] = TPOS(encoding=1, text=tpos_val)
+                    updates["disc"] = tpos_val
                 if album_title:
-                    tags["TALB"] = TALB(encoding=1, text=album_title)
-                tags.save(mp3, v2_version=3, v1=0)
+                    updates["album"] = album_title
+                tagio.open_audio(mp3).write(updates)
                 tmp = album / f".mp3tools-merge-{idx:04d}.tmp"
                 mp3.rename(tmp)
                 staged.append((tmp, new_name))
@@ -331,7 +315,7 @@ def step_merge_subfolders(root: Path, dry_run: bool,
     # Walk sorted so deepest paths come first (rglob collects all, then sort by depth)
     candidates: list[Path] = []
     for d in sorted(root.rglob("*"), key=lambda p: len(p.parts), reverse=True):
-        if d.is_dir():
+        if d.is_dir() and ".mp3tools" not in d.parts:
             subs = _music_subfolders(d)
             if subs:
                 candidates.append(d)
@@ -358,48 +342,45 @@ def step_merge_subfolders(root: Path, dry_run: bool,
 
 # ── Step 2: Fix missing tags ──────────────────────────────────────────────────
 
-def _read_required_tags(mp3: Path) -> dict | None:
-    """Return dict with required tag keys (value or None)."""
-    try:
-        tags = load_id3(mp3)
-    except ID3NoHeaderError:
-        return {k: None for k in REQUIRED_TAG_NAMES}
-    except Exception as e:
-        print(f"  ERROR reading {mp3.name}: {e}")
-        return None
+# Required-tag keys ↔ canonical model keys (the neutral tagio surface).
+_REQ_TO_CANON = {
+    "TPE1": "artist", "ALBUMARTIST": "album_artist", "TIT2": "title",
+    "TALB": "album", "YEAR": "date", "TCON": "genre", "TRCK": "track",
+}
 
+
+def _read_required_tags(mp3: Path) -> dict | None:
+    """Return dict with required tag keys (value or None) via the tag interface.
+    None only on a genuine read error; a tagless file gives an all-None dict."""
+    a = tagio.open_audio(mp3)
+    if a is None:
+        return None
+    c = a.read()
+    d = a.diagnostics()
     result = {}
     for key in REQUIRED_TAG_NAMES:
         if key == "YEAR":
-            tyer = tags.get("TYER")
-            tdrc = tags.get("TDRC")
-            val  = str(tyer.text[0]) if tyer else (str(tdrc.text[0])[:4] if tdrc else None)
-            result["YEAR"] = val
-        elif key == "ALBUMARTIST":
-            result[key] = album_artist_value(tags)
+            # MP3: raw TYER, else TDRC truncated to 4 chars (historical); other
+            # formats: the canonical date.
+            if "tyer" in d:
+                result["YEAR"] = d["tyer"] or (d["tdrc"][:4] if d.get("tdrc") else None)
+            else:
+                result["YEAR"] = c["date"]
         else:
-            frame = tags.get(key)
-            result[key] = str(frame.text[0]) if frame else None
+            result[key] = c[_REQ_TO_CANON[key]]
     return result
 
 
 def _save_tag(mp3: Path, key: str, value: str) -> bool:
+    """Write one required-tag field through the interface (creates the tag on a
+    headerless file). Preserves the historical MP3 mapping (YEAR→TYER, TPE2
+    canonical album artist)."""
+    a = tagio.open_audio(mp3)
+    if a is None:
+        print(f"    ERROR saving {key}: unreadable file")
+        return False
     try:
-        try:
-            tags = load_id3(mp3)
-        except ID3NoHeaderError:
-            tags = ID3()
-        cls_map = {
-            "TPE1": TPE1, "TIT2": TIT2, "TALB": TALB,
-            "YEAR": TYER, "TCON": TCON, "TRCK": TRCK,
-        }
-        if key == "ALBUMARTIST":
-            set_album_artist(tags, value)
-            tags.save(mp3, v2_version=3, v1=0)
-            return True
-        actual = "TYER" if key == "YEAR" else key
-        tags[actual] = cls_map[key](encoding=1, text=value)
-        tags.save(mp3, v2_version=3, v1=0)
+        a.write({_REQ_TO_CANON[key]: value})
         return True
     except Exception as e:
         print(f"    ERROR saving {key}: {e}")
@@ -412,7 +393,7 @@ def step_fix_missing_tags(root: Path, dry_run: bool, *, ask_text=None) -> dict:
 
     # Group files by album folder
     by_folder: dict[Path, list[tuple[Path, dict, list[str]]]] = defaultdict(list)
-    for mp3 in sorted(root.rglob("*.mp3")):
+    for mp3 in sorted(audio_files(root, recursive=True)):
         tag_dict = _read_required_tags(mp3)
         if tag_dict is None:
             continue
@@ -534,7 +515,9 @@ def step_enforce_id3v23(root: Path, dry_run: bool) -> dict:
     _header(3, "Enforce ID3v2.3 (strip ID3v1, downgrade ID3v2.4, convert TDRC→TYER)")
     stats = {"fixed": 0}
 
-    for mp3 in sorted(root.rglob("*.mp3")):
+    for mp3 in sorted(audio_files(root, recursive=True)):
+        if mp3.suffix.lower() != ".mp3":
+            continue                 # ID3 version/v1/TDRC are MP3-only concepts
         # Check for ID3v1 (last 128 bytes start with b'TAG')
         try:
             with open(mp3, "rb") as f:
@@ -635,7 +618,9 @@ def step_strip_tags(root: Path, dry_run: bool, keep_apic: bool = False,
     # Track folders where we've already checked cover extraction (one cover per folder).
     extracted_folders: set[Path] = set()
 
-    for mp3 in sorted(root.rglob("*.mp3")):
+    for mp3 in sorted(audio_files(root, recursive=True)):
+        if mp3.suffix.lower() != ".mp3":
+            continue                 # Opus tag-stripping (Vorbis whitelist) is a follow-up
         try:
             tags = load_id3(mp3)
         except Exception:
@@ -746,36 +731,40 @@ def step_normalize_chars(root: Path, dry_run: bool) -> dict:
     _header(5, "Normalize special characters")
     stats = {"tags": 0, "files": 0}
 
-    for mp3 in sorted(root.rglob("*.mp3")):
-        try:
-            tags = load_id3(mp3)
-        except Exception:
-            continue
+    for mp3 in sorted(audio_files(root, recursive=True)):
+        # Tag-value normalization over all ID3 text frames (MP3 only; Opus
+        # Vorbis-value normalization is a follow-up). Filenames/folders below
+        # are normalized for every format.
+        if mp3.suffix.lower() == ".mp3":
+            try:
+                tags = load_id3(mp3)
+            except Exception:
+                tags = None
+            if tags is not None:
+                tag_changed = False
+                for key in list(tags.keys()):
+                    frame = tags[key]
+                    if not hasattr(frame, "text"):
+                        continue
+                    new_text = []
+                    changed  = False
+                    for t in frame.text:
+                        if isinstance(t, str) and has_special_chars(t):
+                            new_text.append(normalize_string(t))
+                            changed = True
+                        else:
+                            new_text.append(t)
+                    if changed:
+                        old_val = str(frame.text[0])[:60]
+                        new_val = str(new_text[0])[:60]
+                        print(f"  {mp3.name}  {key}: {old_val!r}  ->  {new_val!r}")
+                        frame.text = new_text
+                        tag_changed = True
 
-        tag_changed = False
-        for key in list(tags.keys()):
-            frame = tags[key]
-            if not hasattr(frame, "text"):
-                continue
-            new_text = []
-            changed  = False
-            for t in frame.text:
-                if isinstance(t, str) and has_special_chars(t):
-                    new_text.append(normalize_string(t))
-                    changed = True
-                else:
-                    new_text.append(t)
-            if changed:
-                old_val = str(frame.text[0])[:60]
-                new_val = str(new_text[0])[:60]
-                print(f"  {mp3.name}  {key}: {old_val!r}  ->  {new_val!r}")
-                frame.text = new_text
-                tag_changed = True
-
-        if tag_changed:
-            stats["tags"] += 1
-            if not dry_run:
-                tags.save(mp3, v2_version=3, v1=0)
+                if tag_changed:
+                    stats["tags"] += 1
+                    if not dry_run:
+                        tags.save(mp3, v2_version=3, v1=0)
 
         # Normalize filename
         if has_special_chars(mp3.name):
@@ -790,7 +779,8 @@ def step_normalize_chars(root: Path, dry_run: bool) -> dict:
     # Sort deepest-first so children are renamed before parents; otherwise
     # renaming a parent invalidates the child's path and the child is skipped.
     for folder in sorted(root.rglob("*"), key=lambda p: len(p.parts), reverse=True):
-        if folder.is_dir() and folder != root and has_special_chars(folder.name):
+        if (folder.is_dir() and folder != root and ".mp3tools" not in folder.parts
+                and has_special_chars(folder.name)):
             new_name = normalize_string(folder.name)
             new_path = folder.parent / new_name
             if new_path != folder:
@@ -813,42 +803,28 @@ def step_replace_title_brackets(root: Path, dry_run: bool) -> dict:
     _header("5a", "Replace [] with () in album and song titles")
     stats = {"files": 0, "fields": 0, "errors": 0}
 
-    for mp3 in sorted(root.rglob("*.mp3")):
-        try:
-            tags = load_id3(mp3)
-        except Exception:
+    for mp3 in sorted(audio_files(root, recursive=True)):
+        a = tagio.open_audio(mp3)
+        if a is None:
             stats["errors"] += 1
             continue
+        c = a.read()
 
-        changed = False
-        for frame_id in ("TALB", "TIT2"):
-            frame = tags.get(frame_id)
-            if not frame or not hasattr(frame, "text"):
-                continue
-            new_text = []
-            frame_changed = False
-            for value in frame.text:
-                if isinstance(value, str):
-                    new_value = _replace_brackets(value)
-                    new_text.append(new_value)
-                    if new_value != value:
-                        frame_changed = True
-                else:
-                    new_text.append(value)
-            if not frame_changed:
-                continue
-            old_val = str(frame.text[0])[:60]
-            new_val = str(new_text[0])[:60]
-            print(f"  {mp3.name}  {frame_id}: {old_val!r}  ->  {new_val!r}")
-            frame.text = new_text
-            changed = True
-            stats["fields"] += 1
+        updates = {}
+        for field, label in (("album", "TALB"), ("title", "TIT2")):
+            value = c[field]
+            if isinstance(value, str):
+                new_value = _replace_brackets(value)
+                if new_value != value:
+                    print(f"  {mp3.name}  {label}: {value[:60]!r}  ->  {new_value[:60]!r}")
+                    updates[field] = new_value
+                    stats["fields"] += 1
 
-        if changed:
+        if updates:
             stats["files"] += 1
             if not dry_run:
                 try:
-                    tags.save(mp3, v2_version=3, v1=0)
+                    a.write(updates)
                 except Exception as e:
                     print(f"    ERROR: {e}")
                     stats["errors"] += 1
@@ -867,29 +843,22 @@ def step_normalize_year(root: Path, dry_run: bool) -> dict:
     _header(6, "Normalize year tags")
     stats = {"fixed": 0}
 
-    for mp3 in sorted(root.rglob("*.mp3")):
-        try:
-            tags = load_id3(mp3)
-        except Exception:
+    for mp3 in sorted(audio_files(root, recursive=True)):
+        a = tagio.open_audio(mp3)
+        if a is None:
             continue
-
-        changed = False
-        for frame_id, cls in (("TYER", TYER),):
-            frame = tags.get(frame_id)
-            if not frame:
-                continue
-            current = str(frame.text[0])
-            year    = extract_year(current)
-            if year and current != year:
-                print(f"  {mp3.name}  {frame_id}: {current!r}  ->  {year!r}")
-                if not dry_run:
-                    tags[frame_id] = cls(encoding=1, text=year)
-                changed = True
-
-        if changed:
+        d = a.diagnostics()
+        # MP3 normalizes TYER only (TDRC was converted in step 3); other formats
+        # normalize the canonical date. Both write back via canonical `date`.
+        current = d["tyer"] if "tyer" in d else a.read()["date"]
+        if not current:
+            continue
+        year = extract_year(current)
+        if year and current != year:
+            print(f"  {mp3.name}  year: {current!r}  ->  {year!r}")
             stats["fixed"] += 1
             if not dry_run:
-                tags.save(mp3, v2_version=3, v1=0)
+                a.write({"date": year})
 
     if stats["fixed"] == 0:
         print("  All year tags already normalized.")
@@ -900,11 +869,10 @@ def step_normalize_year(root: Path, dry_run: bool) -> dict:
 
 # ── Step 7: Renumber tracks to close gaps ────────────────────────────────────
 
-def _disc_key(tags: ID3) -> str | None:
-    """Return disc number string from TPOS (e.g. '1' from '1/2'), or None."""
-    tpos = tags.get("TPOS")
-    if tpos and hasattr(tpos, "text") and tpos.text:
-        val = str(tpos.text[0]).split("/")[0].strip()
+def _disc_key(disc: str | None) -> str | None:
+    """Disc-number key from a canonical disc value (e.g. '1' from '1/2'), or None."""
+    if disc and str(disc).strip():
+        val = str(disc).split("/")[0].strip()
         return val or None
     return None
 
@@ -914,7 +882,7 @@ def step_renumber_tracks(root: Path, dry_run: bool, respect_tpos: bool = False) 
     stats = {"fixed": 0}
 
     for folder in sorted(album_folders(root)):
-        mp3s = sorted(folder.glob("*.mp3"))
+        mp3s = sorted(audio_files(folder))
         if not mp3s:
             continue
 
@@ -922,14 +890,13 @@ def step_renumber_tracks(root: Path, dry_run: bool, respect_tpos: bool = False) 
             disc_groups: dict[str | None, list[tuple[int, Path]]] = defaultdict(list)
             for mp3 in mp3s:
                 try:
-                    tags = load_id3(mp3)
-                    trck = tags.get("TRCK")
-                    if not trck:
+                    c = tagio.open_audio(mp3).read()
+                    if not c["track"]:
                         continue
-                    num, _ = parse_track(str(trck.text[0]))
+                    num, _ = parse_track(str(c["track"]))
                     if num is None:
                         continue
-                    disc_groups[_disc_key(tags)].append((num, mp3))
+                    disc_groups[_disc_key(c["disc"])].append((num, mp3))
                 except Exception:
                     continue
             groups = list(disc_groups.values())
@@ -937,11 +904,10 @@ def step_renumber_tracks(root: Path, dry_run: bool, respect_tpos: bool = False) 
             group: list[tuple[int, Path]] = []
             for mp3 in mp3s:
                 try:
-                    tags = load_id3(mp3)
-                    trck = tags.get("TRCK")
-                    if not trck:
+                    c = tagio.open_audio(mp3).read()
+                    if not c["track"]:
                         continue
-                    num, _ = parse_track(str(trck.text[0]))
+                    num, _ = parse_track(str(c["track"]))
                     if num is None:
                         continue
                     group.append((num, mp3))
@@ -965,14 +931,13 @@ def step_renumber_tracks(root: Path, dry_run: bool, respect_tpos: bool = False) 
                 if new_num == old_num:
                     continue
                 try:
-                    tags = load_id3(mp3)
-                    original = str(tags["TRCK"].text[0])
+                    a = tagio.open_audio(mp3)
+                    original = str(a.read()["track"])
                     new_val = f"{str(new_num).zfill(width)}/{total}"
                     print(f"  {mp3.name}  TRCK: {original}  ->  {new_val}")
                     stats["fixed"] += 1
                     if not dry_run:
-                        tags["TRCK"] = TRCK(encoding=1, text=new_val)
-                        tags.save(mp3, v2_version=3, v1=0)
+                        a.write({"track": new_val})
                 except Exception as e:
                     print(f"  ERROR ({mp3.name}): {e}")
 
@@ -992,9 +957,9 @@ def step_pad_tracks(root: Path, dry_run: bool, respect_tpos: bool = False) -> di
     if respect_tpos:
         disc_counts: dict[tuple[Path, str | None], int] = defaultdict(int)
         mp3_disc: dict[Path, str | None] = {}
-        for mp3 in root.rglob("*.mp3"):
+        for mp3 in audio_files(root, recursive=True):
             try:
-                disc = _disc_key(load_id3(mp3))
+                disc = _disc_key(tagio.open_audio(mp3).read()["disc"])
             except Exception:
                 disc = None
             mp3_disc[mp3] = disc
@@ -1005,22 +970,20 @@ def step_pad_tracks(root: Path, dry_run: bool, respect_tpos: bool = False) -> di
         }
     else:
         folder_width: dict[Path, int] = {}
-        for mp3 in root.rglob("*.mp3"):
+        for mp3 in audio_files(root, recursive=True):
             f = mp3.parent
             folder_width[f] = folder_width.get(f, 0) + 1
         folder_width = {f: (3 if n >= 100 else 2) for f, n in folder_width.items()}
 
-    for mp3 in sorted(root.rglob("*.mp3")):
-        try:
-            tags = load_id3(mp3)
-        except Exception:
+    for mp3 in sorted(audio_files(root, recursive=True)):
+        a = tagio.open_audio(mp3)
+        if a is None:
             continue
 
-        trck = tags.get("TRCK")
-        if not trck:
+        original = a.read()["track"]
+        if not original:
             continue
 
-        original = str(trck.text[0])
         num, total = parse_track(original)
         if num is None:
             continue
@@ -1034,8 +997,7 @@ def step_pad_tracks(root: Path, dry_run: bool, respect_tpos: bool = False) -> di
             print(f"  {mp3.name}  TRCK: {original}  ->  {new_val}")
             stats["fixed"] += 1
             if not dry_run:
-                tags["TRCK"] = TRCK(encoding=1, text=new_val)
-                tags.save(mp3, v2_version=3, v1=0)
+                a.write({"track": new_val})
 
     if stats["fixed"] == 0:
         print("  All track numbers already padded.")
@@ -1051,14 +1013,14 @@ def step_set_total_tracks(root: Path, dry_run: bool, respect_tpos: bool = False)
     stats = {"fixed": 0}
 
     for folder in sorted(album_folders(root)):
-        mp3s = sorted(folder.glob("*.mp3"))
+        mp3s = sorted(audio_files(folder))
 
         if respect_tpos:
             # Group by disc number; set total per disc rather than per folder.
             disc_groups: dict[str | None, list[Path]] = defaultdict(list)
             for mp3 in mp3s:
                 try:
-                    disc = _disc_key(load_id3(mp3))
+                    disc = _disc_key(tagio.open_audio(mp3).read()["disc"])
                 except Exception:
                     disc = None
                 disc_groups[disc].append(mp3)
@@ -1066,14 +1028,12 @@ def step_set_total_tracks(root: Path, dry_run: bool, respect_tpos: bool = False)
                 disc_total = len(disc_mp3s)
                 width = 3 if disc_total >= 100 else 2
                 for mp3 in disc_mp3s:
-                    try:
-                        tags = load_id3(mp3)
-                    except Exception:
+                    a = tagio.open_audio(mp3)
+                    if a is None:
                         continue
-                    trck = tags.get("TRCK")
-                    if not trck:
+                    original = a.read()["track"]
+                    if not original:
                         continue
-                    original = str(trck.text[0])
                     num, _ = parse_track(original)
                     if num is None:
                         continue
@@ -1082,20 +1042,17 @@ def step_set_total_tracks(root: Path, dry_run: bool, respect_tpos: bool = False)
                         print(f"  {mp3.name}  TRCK: {original}  ->  {new_val}")
                         stats["fixed"] += 1
                         if not dry_run:
-                            tags["TRCK"] = TRCK(encoding=1, text=new_val)
-                            tags.save(mp3, v2_version=3, v1=0)
+                            a.write({"track": new_val})
         else:
             total = len(mp3s)
             width = 3 if total >= 100 else 2
             for mp3 in mp3s:
-                try:
-                    tags = load_id3(mp3)
-                except Exception:
+                a = tagio.open_audio(mp3)
+                if a is None:
                     continue
-                trck = tags.get("TRCK")
-                if not trck:
+                original = a.read()["track"]
+                if not original:
                     continue
-                original = str(trck.text[0])
                 num, cur_total = parse_track(original)
                 if num is None:
                     continue
@@ -1104,8 +1061,7 @@ def step_set_total_tracks(root: Path, dry_run: bool, respect_tpos: bool = False)
                     print(f"  {mp3.name}  TRCK: {original}  ->  {new_val}")
                     stats["fixed"] += 1
                     if not dry_run:
-                        tags["TRCK"] = TRCK(encoding=1, text=new_val)
-                        tags.save(mp3, v2_version=3, v1=0)
+                        a.write({"track": new_val})
 
     if stats["fixed"] == 0:
         print("  All track totals already correct.")
@@ -1119,19 +1075,15 @@ def step_set_total_tracks(root: Path, dry_run: bool, respect_tpos: bool = False)
 def _album_folder_name(folder: Path) -> str | None:
     """Compute the correct "YEAR - Album" name from folder contents."""
     years, albums = [], []
-    for mp3 in folder.glob("*.mp3"):
+    for mp3 in audio_files(folder):
         try:
-            tags = load_id3(mp3)
-            for fid in ("TYER", "TDRC"):
-                frame = tags.get(fid)
-                if frame:
-                    y = extract_year(str(frame.text[0]))
-                    if y:
-                        years.append(y)
-                        break
-            talb = tags.get("TALB")
-            if talb:
-                albums.append(str(talb.text[0]))
+            c = tagio.open_audio(mp3).read()
+            if c["date"]:
+                y = extract_year(str(c["date"]))
+                if y:
+                    years.append(y)
+            if c["album"]:
+                albums.append(c["album"])
         except Exception:
             continue
     year  = Counter(years).most_common(1)[0][0]  if years  else None
@@ -1186,7 +1138,7 @@ def step_deduplicate_albums(root: Path, dry_run: bool) -> dict:
     stats = {"retagged": 0, "renamed": 0, "errors": 0}
 
     artist_candidates: set[Path] = set()
-    for mp3 in root.rglob("*.mp3"):
+    for mp3 in audio_files(root, recursive=True):
         album = mp3.parent
         artist = album.parent
         if artist != root and album.parent.parent == root:
@@ -1197,12 +1149,11 @@ def step_deduplicate_albums(root: Path, dry_run: bool) -> dict:
         folder_title: dict[Path, str] = {}
         for album_folder in sorted(f for f in artist_folder.iterdir() if f.is_dir()):
             titles = []
-            for mp3 in album_folder.glob("*.mp3"):
+            for mp3 in audio_files(album_folder):
                 try:
-                    tags = load_id3(mp3)
-                    talb = tags.get("TALB")
+                    talb = tagio.open_audio(mp3).read()["album"]
                     if talb:
-                        titles.append(str(talb.text[0]))
+                        titles.append(talb)
                 except Exception:
                     pass
             if titles:
@@ -1219,22 +1170,18 @@ def step_deduplicate_albums(root: Path, dry_run: bool) -> dict:
             # First folder is canonical; subsequent ones get (2), (3), ...
             for i, folder in enumerate(folders[1:], 2):
                 new_title = f"{title} ({i})"
-                mp3_list = sorted(folder.glob("*.mp3"))
+                mp3_list = sorted(audio_files(folder))
 
                 # Get year from first available MP3
                 year = None
                 for mp3 in mp3_list:
                     try:
-                        tags = load_id3(mp3)
-                        for fid in ("TYER", "TDRC"):
-                            frame = tags.get(fid)
-                            if frame:
-                                y = extract_year(str(frame.text[0]))
-                                if y:
-                                    year = y
-                                    break
-                        if year:
-                            break
+                        date = tagio.open_audio(mp3).read()["date"]
+                        if date:
+                            y = extract_year(str(date))
+                            if y:
+                                year = y
+                                break
                     except Exception:
                         pass
 
@@ -1260,9 +1207,7 @@ def step_deduplicate_albums(root: Path, dry_run: bool) -> dict:
 
                 for mp3 in mp3_list:
                     try:
-                        tags = load_id3(mp3)
-                        tags["TALB"] = TALB(encoding=1, text=new_title)
-                        tags.save(mp3, v2_version=3, v1=0)
+                        tagio.open_audio(mp3).write({"album": new_title})
                         stats["retagged"] += 1
                     except Exception as e:
                         print(f"    ERROR retagging {mp3.name}: {e}")
@@ -1293,7 +1238,7 @@ def step_rename_artist_folders(root: Path, dry_run: bool, *, ask_choice=None) ->
     # Album artist folders: direct children of root that do NOT directly contain MP3s
     # but whose children do contain MP3s (standard 3-level structure)
     artist_candidates: set[Path] = set()
-    for mp3 in root.rglob("*.mp3"):
+    for mp3 in audio_files(root, recursive=True):
         album = mp3.parent
         artist = album.parent
         if artist != root and album.parent.parent == root:
@@ -1306,18 +1251,17 @@ def step_rename_artist_folders(root: Path, dry_run: bool, *, ask_choice=None) ->
         # Most common album artist across all MP3s in this subtree.
         # Missing Album Artist is repaired from TPE1 before folder comparisons.
         names: list[str] = []
-        mp3_list = sorted(artist_folder.rglob("*.mp3"))
+        mp3_list = sorted(audio_files(artist_folder, recursive=True))
         for mp3 in mp3_list:
             try:
-                tags = load_id3(mp3)
-                album_artist = album_artist_value(tags)
-                tpe1 = tags.get("TPE1")
-                if not album_artist and tpe1:
-                    value = normalize_string(str(tpe1.text[0]))
+                a = tagio.open_audio(mp3)
+                c = a.read()
+                album_artist = c["album_artist"]
+                if not album_artist and c["artist"]:
+                    value = normalize_string(str(c["artist"]))
                     names.append(value)
                     if not dry_run:
-                        set_album_artist(tags, value)
-                        tags.save(mp3, v2_version=3, v1=0)
+                        a.write({"album_artist": value})
                         stats["retagged"] += 1
                     continue
                 if album_artist:
@@ -1361,9 +1305,7 @@ def step_rename_artist_folders(root: Path, dry_run: bool, *, ask_choice=None) ->
                     retagged = 0
                     for mp3 in mp3_list:
                         try:
-                            tags = load_id3(mp3)
-                            set_album_artist(tags, folder_artist)
-                            tags.save(mp3, v2_version=3, v1=0)
+                            tagio.open_audio(mp3).write({"album_artist": folder_artist})
                             retagged += 1
                         except Exception as e:
                             print(f"    ERROR retagging {mp3.name}: {e}")
@@ -1398,7 +1340,7 @@ def step_rename_artist_folders(root: Path, dry_run: bool, *, ask_choice=None) ->
         effective_name = artist_folder.name
         for album_subfolder in sorted(f for f in artist_folder.iterdir() if f.is_dir()):
             album_artists: list[str] = []
-            album_mp3s = sorted(album_subfolder.glob("*.mp3"))
+            album_mp3s = sorted(audio_files(album_subfolder))
             for mp3 in album_mp3s:
                 try:
                     tags = load_id3(mp3)
@@ -1444,9 +1386,7 @@ def step_rename_artist_folders(root: Path, dry_run: bool, *, ask_choice=None) ->
                 retagged = 0
                 for mp3 in album_mp3s:
                     try:
-                        tags = load_id3(mp3)
-                        set_album_artist(tags, effective_name)
-                        tags.save(mp3, v2_version=3, v1=0)
+                        tagio.open_audio(mp3).write({"album_artist": effective_name})
                         retagged += 1
                     except Exception as e:
                         print(f"    ERROR retagging {mp3.name}: {e}")
@@ -1486,9 +1426,7 @@ def step_rename_artist_folders(root: Path, dry_run: bool, *, ask_choice=None) ->
                 retagged = 0
                 for mp3 in album_mp3s:
                     try:
-                        tags = load_id3(mp3)
-                        set_album_artist(tags, effective_name)
-                        tags.save(mp3, v2_version=3, v1=0)
+                        tagio.open_audio(mp3).write({"album_artist": effective_name})
                         retagged += 1
                     except Exception as e:
                         print(f"    ERROR retagging {mp3.name}: {e}")
@@ -1526,38 +1464,38 @@ def step_rename_files(root: Path, dry_run: bool) -> dict:
 
     # Pre-compute width per folder
     folder_width: dict[Path, int] = {}
-    for mp3 in root.rglob("*.mp3"):
+    for mp3 in audio_files(root, recursive=True):
         f = mp3.parent
         folder_width[f] = folder_width.get(f, 0) + 1
     folder_width = {f: (3 if n >= 100 else 2) for f, n in folder_width.items()}
 
-    for mp3 in sorted(root.rglob("*.mp3")):
-        try:
-            tags = load_id3(mp3)
-        except Exception:
+    for mp3 in sorted(audio_files(root, recursive=True)):
+        a = tagio.open_audio(mp3)
+        if a is None:
             continue
+        c = a.read()
 
-        artist = tags.get("TPE1")
-        title  = tags.get("TIT2")
-        trck   = tags.get("TRCK")
+        artist = c["artist"]
+        title  = c["title"]
+        trck   = c["track"]
 
         if not artist or not title or not trck:
-            missing = [n for t, n in [("TPE1", "artist"), ("TIT2", "title"), ("TRCK", "track")]
-                       if not tags.get(t)]
+            missing = [n for v, n in [(artist, "artist"), (title, "title"), (trck, "track")]
+                       if not v]
             print(f"  SKIP {mp3.name} (missing: {', '.join(missing)})")
             stats["skipped"] += 1
             continue
 
-        num, _ = parse_track(str(trck.text[0]))
+        num, _ = parse_track(str(trck))
         if num is None:
             print(f"  SKIP {mp3.name} (invalid track number)")
             stats["skipped"] += 1
             continue
 
         width    = folder_width.get(mp3.parent, 2)
-        a_str    = sanitize_name(str(artist.text[0]))
-        t_str    = sanitize_name(str(title.text[0]))
-        new_name = f"{str(num).zfill(width)}. {a_str} - {t_str}.mp3"
+        a_str    = sanitize_name(str(artist))
+        t_str    = sanitize_name(str(title))
+        new_name = f"{str(num).zfill(width)}. {a_str} - {t_str}{mp3.suffix.lower()}"
 
         if mp3.name == new_name:
             continue
@@ -1593,20 +1531,19 @@ def step_enforce_track_artist(root: Path, dry_run: bool) -> dict:
     _header("12a", "Enforce Artist = Album Artist")
     stats = {"fixed": 0, "skipped": 0, "errors": 0}
 
-    for mp3 in sorted(root.rglob("*.mp3")):
-        try:
-            tags = load_id3(mp3)
-        except Exception:
+    for mp3 in sorted(audio_files(root, recursive=True)):
+        a = tagio.open_audio(mp3)
+        if a is None:
             stats["errors"] += 1
             continue
+        c = a.read()
 
-        album_artist = album_artist_value(tags)
+        album_artist = c["album_artist"]
         if not album_artist:
             stats["skipped"] += 1
             continue
 
-        artist = tags.get("TPE1")
-        artist_value = str(artist.text[0]) if artist and artist.text else ""
+        artist_value = c["artist"] or ""
         if artist_value == album_artist:
             stats["skipped"] += 1
             continue
@@ -1617,8 +1554,7 @@ def step_enforce_track_artist(root: Path, dry_run: bool) -> dict:
         stats["fixed"] += 1
         if not dry_run:
             try:
-                tags["TPE1"] = TPE1(encoding=1, text=album_artist)
-                tags.save(mp3, v2_version=3, v1=0)
+                a.write({"artist": album_artist})
             except Exception as e:
                 print(f"    ERROR: {e}")
                 stats["errors"] += 1
@@ -1649,9 +1585,11 @@ def step_clean_files(root: Path, dry_run: bool, cover_art: str = "folder",
 
     for folder in sorted(album_folders(root)):
         all_files = [f for f in folder.iterdir() if f.is_file()]
-        mp3s      = [f for f in all_files if f.suffix.lower() == ".mp3"]
+        # Any recognized audio format counts as content — only non-audio,
+        # non-image files are candidate strays (so .opus isn't deleted as junk).
+        audio     = [f for f in all_files if f.suffix.lower() in AUDIO_EXTENSIONS]
         images    = [f for f in all_files if _is_image(f.name)]
-        others    = [f for f in all_files if f not in mp3s and f not in images]
+        others    = [f for f in all_files if f not in audio and f not in images]
 
         cover_images  = [f for f in images if _cover_stem(f.name)]
         other_images  = [f for f in images if not _cover_stem(f.name)]
@@ -1756,33 +1694,21 @@ def _find_cover_file(folder: Path) -> Path | None:
     return None
 
 
-def _prepare_cover_data(image_path: Path, max_size: int) -> tuple[bytes, str] | None:
+def _prepare_cover_data(image_path: Path, max_size: int,
+                        quality: int = DEFAULT_JPEG_QUALITY) -> tuple[bytes, str] | None:
     try:
         suffix = image_path.suffix.lower()
         mime   = "image/jpeg" if suffix in (".jpg", ".jpeg") else "image/png"
         data   = image_path.read_bytes()
-        if max_size > 0:
-            try:
-                import io
-                from PIL import Image
-                img = Image.open(image_path)
-                if img.width > max_size or img.height > max_size:
-                    img = img.convert("RGB")
-                    img.thumbnail((max_size, max_size), Image.LANCZOS)
-                    buf = io.BytesIO()
-                    img.save(buf, "JPEG", quality=88)
-                    data = buf.getvalue()
-                    mime = "image/jpeg"
-            except ImportError:
-                pass
-        return data, mime
+        return normalize_cover_art(data, mime, max_size, quality)
     except Exception as e:
         print(f"  ERROR reading {image_path.name}: {e}")
         return None
 
 
 def step_embed_cover_art(root: Path, dry_run: bool,
-                         max_size: int = 500, delete_covers: bool = False) -> dict:
+                         max_size: int = 500, delete_covers: bool = False,
+                         quality: int = DEFAULT_JPEG_QUALITY) -> dict:
     _header(15, "Embed cover art")
     stats = {"embedded": 0, "already_ok": 0, "no_cover": 0, "errors": 0}
 
@@ -1795,28 +1721,25 @@ def step_embed_cover_art(root: Path, dry_run: bool,
                 stats["no_cover"] += 1
             continue
 
-        prepared = _prepare_cover_data(cover, max_size)
+        prepared = _prepare_cover_data(cover, max_size, quality)
         if not prepared:
             stats["errors"] += 1
             continue
         data, mime = prepared
 
         folder_errors = 0
-        for mp3 in sorted(folder.glob("*.mp3")):
+        for mp3 in sorted(audio_files(folder)):
             try:
-                tags = load_id3(mp3)
-                existing = tags.get("APIC:")
-                if existing and existing.data == data:
+                a = tagio.open_audio(mp3)
+                existing = a.get_cover()
+                if existing and existing[0] == data:
                     stats["already_ok"] += 1
                     continue
                 rel = mp3.relative_to(root)
                 print(f"  {rel}")
                 stats["embedded"] += 1
                 if not dry_run:
-                    tags["APIC:"] = APIC(
-                        encoding=3, mime=mime, type=3, desc="", data=data,
-                    )
-                    tags.save(mp3, v2_version=3, v1=0)
+                    a.set_cover(data, mime)
             except Exception as e:
                 print(f"  ERROR ({mp3.name}): {e}")
                 stats["errors"] += 1
@@ -1845,13 +1768,12 @@ def step_embed_cover_art(root: Path, dry_run: bool,
 # ── Step 15: Fetch missing album art online ───────────────────────────────────
 
 def _all_tracks_have_embedded_art(folder: Path) -> bool:
-    mp3s = sorted(folder.glob("*.mp3"))
+    mp3s = sorted(audio_files(folder))
     if not mp3s:
         return False
     for mp3 in mp3s:
         try:
-            tags = load_id3(mp3)
-            if not any(k.startswith("APIC") for k in tags.keys()):
+            if not tagio.open_audio(mp3).has_cover():
                 return False
         except Exception:
             return False
@@ -1873,15 +1795,13 @@ def _album_search_terms(folder: Path) -> tuple[str, str]:
     m = re.match(r"^\d{4}\s*-\s*(.+)$", album)
     if m:
         album = m.group(1)
-    for mp3 in folder.glob("*.mp3"):
+    for mp3 in audio_files(folder):
         try:
-            tags = load_id3(mp3)
-            aa   = album_artist_value(tags)
-            if aa:
-                artist = aa
-            talb = tags.get("TALB")
-            if talb:
-                album = str(talb.text[0])
+            c = tagio.open_audio(mp3).read()
+            if c["album_artist"]:
+                artist = c["album_artist"]
+            if c["album"]:
+                album = c["album"]
         except Exception:
             pass
         break
@@ -1889,10 +1809,10 @@ def _album_search_terms(folder: Path) -> tuple[str, str]:
 
 
 def _apply_art_to_folder(folder: Path, data: bytes, mime: str,
-                          cover_art: str, max_size: int) -> tuple[int, int]:
+                          cover_art: str, max_size: int,
+                          quality: int = DEFAULT_JPEG_QUALITY) -> tuple[int, int]:
     """Write/embed artwork per cover_art mode. Returns (updated, errors)."""
-    from fetch_art import resize_artwork
-    data, mime = resize_artwork(data, mime, max_size)
+    data, mime = normalize_cover_art(data, mime, max_size, quality)
 
     updated = errors = 0
 
@@ -1913,11 +1833,9 @@ def _apply_art_to_folder(folder: Path, data: bytes, mime: str,
             errors += 1
 
     if cover_art in ("embed", "both"):
-        for mp3 in sorted(folder.glob("*.mp3")):
+        for mp3 in sorted(audio_files(folder)):
             try:
-                tags = load_id3(mp3)
-                tags["APIC:"] = APIC(encoding=3, mime=mime, type=3, desc="", data=data)
-                tags.save(mp3, v2_version=3, v1=0)
+                tagio.open_audio(mp3).set_cover(data, mime)
                 updated += 1
             except Exception as e:
                 print(f"  ERROR embedding in {mp3.name}: {e}")
@@ -1929,7 +1847,8 @@ def _apply_art_to_folder(folder: Path, data: bytes, mime: str,
 def step_fetch_missing_art(root: Path, dry_run: bool,
                             settings: dict | None = None,
                             cover_art: str = "folder",
-                            max_size: int = 500) -> dict:
+                            max_size: int = 500,
+                            quality: int = DEFAULT_JPEG_QUALITY) -> dict:
     _header(16, "Fetch missing album art online")
     from fetch_art import CONFIDENT_MATCH_SCORE, search_art_sources, fetch_artwork
 
@@ -1993,7 +1912,7 @@ def step_fetch_missing_art(root: Path, dry_run: bool,
             stats["errors"] += 1
             continue
 
-        _, errs = _apply_art_to_folder(folder, data, mime, cover_art, max_size)
+        _, errs = _apply_art_to_folder(folder, data, mime, cover_art, max_size, quality)
         if errs:
             stats["errors"] += errs
         else:
@@ -2012,6 +1931,17 @@ def step_fetch_missing_art(root: Path, dry_run: bool,
     if stats["errors"]:    parts.append(f"Errors: {stats['errors']}")
     print("\n  " + ("  ".join(parts) if parts else "Nothing to do."))
     return stats
+
+
+# ── Step 17: Compute ReplayGain ───────────────────────────────────────────────
+
+def step_replay_gain(root: Path, dry_run: bool, *, force: bool = False,
+                     cancelled=None) -> dict:
+    """Measure + tag every album that lacks ReplayGain (or whose album values
+    disagree). Last on purpose: merging/deduplicating changes album membership,
+    which would invalidate album gain computed earlier."""
+    _header(17, "Compute ReplayGain")
+    return replaygain.scan_library(root, dry_run, force=force, cancelled=cancelled)
 
 
 # ── Main ──────────────────────────────────────────────────────────────────────
@@ -2073,6 +2003,11 @@ Examples:
         metavar="PX",
         help="Max embed pixel width (0 = no resize; default: read from library settings)",
     )
+    parser.add_argument(
+        "--force-replaygain",
+        action="store_true",
+        help="Step 17: re-measure every album, not only those missing ReplayGain",
+    )
     args = parser.parse_args()
 
     root = args.directory.resolve()
@@ -2084,10 +2019,13 @@ Examples:
     cover_art        = args.cover_art or sett["cover_art"]
     cover_art_size   = (args.cover_art_size if args.cover_art_size is not None
                         else sett["cover_art_embed_size"])
+    cover_art_quality = sett.get("cover_art_jpeg_quality", DEFAULT_JPEG_QUALITY)
     fetch_art_online        = sett.get("fetch_art_online", False)
     enforce_track_artist    = sett.get("enforce_artist_equals_album_artist", False)
     replace_title_brackets  = sett.get("replace_brackets_with_parentheses", False)
-    preserve_replay_gain    = sett.get("preserve_replay_gain", False)
+    compute_replay_gain     = sett.get("compute_replay_gain", False)
+    # Computing ReplayGain is pointless if step 4 then strips it.
+    preserve_replay_gain    = sett.get("preserve_replay_gain", False) or compute_replay_gain
     preserve_tcmp           = sett.get("preserve_tcmp", False)
     preserve_disc_numbers   = sett.get("preserve_disc_numbers", False)
     preserve_gapless        = sett.get("preserve_gapless", False)
@@ -2154,6 +2092,7 @@ Examples:
                 root, args.dry_run,
                 max_size=cover_art_size,
                 delete_covers=(cover_art == "embed"),
+                quality=cover_art_quality,
             )
 
     if (not step_filter and fetch_art_online) or (step_filter and 16 in step_filter):
@@ -2162,7 +2101,12 @@ Examples:
                 settings=sett,
                 cover_art=cover_art,
                 max_size=cover_art_size,
+                quality=cover_art_quality,
             )
+
+    if ((not step_filter and compute_replay_gain)
+            or (step_filter and 17 in step_filter)):
+        step_replay_gain(root, args.dry_run, force=args.force_replaygain)
 
     print("\n" + "=" * 60)
     if args.dry_run:

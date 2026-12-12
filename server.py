@@ -33,8 +33,13 @@ from pydantic import BaseModel
 import album_stream
 import audit
 import browse
+import desktop
+import tagio
+from chars import AUDIO_EXTENSIONS, audio_files
 import fetch_art
+import replaygain
 import rip_cd
+import encoding
 import settings as settings_mod
 import sync_library as sync
 import webauth
@@ -43,6 +48,12 @@ from webjobs import MANAGER
 # ── Library root ──────────────────────────────────────────────────────────────
 # Set by main() (or by tests via set_root) before requests are served.
 ROOT: Path = Path.cwd()
+
+# False only in desktop mode before a library has been opened: the app can start
+# with no argument and nothing remembered, and ROOT is meaningless until the user
+# picks one. While False, _library_gate answers every API route but the picker
+# surface with 503 so nothing scans or mutates the wrong tree. set_root() flips it.
+LIBRARY_READY: bool = False
 
 # True when started with --lan (bound to 0.0.0.0 for the local network). Only
 # affects what we print and the /api/whoami hint — guest gating keys off the
@@ -379,8 +390,9 @@ def _read_log(limit: int) -> list[dict]:
 
 def set_root(path) -> None:
     """Point the server at a library root (used by main() and tests)."""
-    global ROOT
+    global ROOT, LIBRARY_READY
     ROOT = Path(path).expanduser().resolve()
+    LIBRARY_READY = True
     webauth.configure(ROOT)
 
 
@@ -433,6 +445,25 @@ def _real_client_ip(request: Request) -> str:
     return client.host if client is not None else "local"
 
 
+def _bearer_token(request: Request) -> str | None:
+    """The token from an `Authorization: Bearer <token>` header, if present.
+    Native clients (the iOS app) carry the session token this way instead of the
+    browser cookie; it resolves through the same webauth session table + device
+    whitelist, so a token only ever elevates to member/pending (never owner) and
+    only on a trusted-proxied request — identical trust to the cookie."""
+    auth = request.headers.get("authorization", "")
+    if auth[:7].lower() == "bearer ":
+        tok = auth[7:].strip()
+        return tok or None
+    return None
+
+
+def _session_token(request: Request) -> str | None:
+    """The session token for this request from either transport: the bearer
+    header (native app) or the cookie (browser)."""
+    return _bearer_token(request) or request.cookies.get(webauth.COOKIE_NAME)
+
+
 def _role(request: Request) -> str:
     """'owner' | 'member' | 'pending' | 'blocked' | 'lan' | 'anonymous'.
     Library/UI gating keys off this. When REMOTE_MODE is off there are no proxied
@@ -440,7 +471,7 @@ def _role(request: Request) -> str:
     if _is_owner(request):
         return "owner"
     if _via_proxy(request):
-        return webauth.resolve(request.cookies.get(webauth.COOKIE_NAME))
+        return webauth.resolve(_session_token(request))
     return "lan"                         # direct non-loopback client (LAN guest)
 
 
@@ -497,9 +528,10 @@ app = FastAPI(title="mp3tools web")
 _GUEST_GET_PATHS = frozenset({
     "/", "/api/tree", "/api/album", "/api/albums", "/api/search",
     "/api/genre", "/api/genres",
+    "/api/collections", "/api/collection",
     "/api/track", "/api/album_stream", "/api/album_manifest",
     "/api/cover", "/api/background", "/api/settings",
-    "/api/whoami",
+    "/api/whoami", "/api/app/manifest",
 })
 
 
@@ -524,6 +556,23 @@ def _auth_surface_allowed(method: str, path: str) -> bool:
     if method == "POST":
         return path in _AUTH_SURFACE_POST
     return False
+
+
+# Reachable with no library open (desktop mode, first run): the bootstrap probe
+# plus the picker itself. Everything else waits for a root.
+_NO_LIBRARY_OK = frozenset({
+    "/api/whoami", "/api/desktop/pick", "/api/desktop/recent", "/api/desktop/root",
+})
+
+
+@app.middleware("http")
+async def _library_gate(request: Request, call_next):
+    """503 every API route until a library is open. Defined before _access_gate so
+    it runs *inside* it — role checks still answer first."""
+    path = request.url.path
+    if LIBRARY_READY or path in _NO_LIBRARY_OK or not path.startswith("/api/"):
+        return await call_next(request)
+    return JSONResponse(status_code=503, content={"detail": "no library open"})
 
 
 @app.middleware("http")
@@ -626,7 +675,64 @@ def api_whoami(request: Request, cid: str = Query(None)) -> JSONResponse:
         # Only meaningful in remote mode; lets the login screen warn if the owner
         # enabled --remote but never set a password.
         "password_set": webauth.password_set() if REMOTE_MODE else False,
+        # Server capability: whether the transcoded album stream can use Opus.
+        # The client resolves its stream codec from this + canPlayType, so the
+        # player's encoding indicator always reflects what's actually served.
+        "stream_opus": album_stream.has_libopus(),
+        # Native shell: the SPA swaps browser uploads for real folder picks, and
+        # shows the library picker while `library` is empty.
+        "desktop": desktop.ACTIVE,
+        "library": str(ROOT) if LIBRARY_READY else "",
     })
+
+
+# ── Desktop shell (native window only) ────────────────────────────────────────
+# Owner-only by construction: none of these are in _GUEST_GET_PATHS, and desktop
+# mode is a loopback window. Never allowlist them — /api/desktop/root repoints the
+# whole server, and /api/desktop/pick opens a dialog on the owner's screen.
+
+def _require_desktop() -> None:
+    if not desktop.ACTIVE:
+        raise HTTPException(status_code=400, detail="not running in desktop mode")
+
+
+@app.post("/api/desktop/pick")
+def api_desktop_pick(body: dict = None) -> JSONResponse:
+    """Open a native folder chooser; returns the chosen path, or "" if cancelled.
+    The request blocks while the dialog is up — that is what makes it feel native."""
+    _require_desktop()
+    body = body or {}
+    if str(body.get("kind", "folder")) != "folder":
+        raise HTTPException(status_code=400, detail="unsupported dialog")
+    return JSONResponse({"path": desktop.pick_folder(str(body.get("directory", "")))})
+
+
+@app.get("/api/desktop/recent")
+def api_desktop_recent() -> JSONResponse:
+    """Libraries to offer on the picker screen (most recent first)."""
+    _require_desktop()
+    return JSONResponse({"recent": desktop.recent_roots(),
+                         "current": str(ROOT) if LIBRARY_READY else ""})
+
+
+@app.post("/api/desktop/root")
+def api_desktop_root(body: dict = None) -> JSONResponse:
+    """Open a library: repoint ROOT, remember it for next launch, and drop the
+    caches keyed to the old tree. Refused while a job is running — a standardize,
+    import or rip is mid-write into the library it was started against."""
+    _require_desktop()
+    path = str((body or {}).get("path", "")).strip()
+    if not path:
+        raise HTTPException(status_code=400, detail="missing path")
+    target = Path(path).expanduser().resolve()
+    if not target.is_dir():
+        raise HTTPException(status_code=400, detail="not a directory")
+    if MANAGER.active():
+        raise HTTPException(status_code=409, detail="an operation is still running")
+    set_root(target)
+    browse.invalidate_caches()
+    desktop.remember_root(target)
+    return JSONResponse({"root": str(ROOT)})
 
 
 # ── Remote authentication (shared password + device approval) ─────────────────
@@ -660,7 +766,10 @@ def api_login(request: Request, body: dict) -> JSONResponse:
     state = webauth.register_pending(cid, ip, name)   # unknown → pending
     token = webauth.create_session(cid, ip)
     role = "member" if state == "approved" else "pending"
-    resp = JSONResponse({"role": role})
+    # Return the token in the body for native clients (the iOS app stores it in
+    # the Keychain and sends it as a Bearer header). Browsers ignore this field
+    # and rely on the HttpOnly cookie below — the cookie is never exposed to JS.
+    resp = JSONResponse({"role": role, "token": token})
     resp.set_cookie(webauth.COOKIE_NAME, token, max_age=webauth.SESSION_TTL,
                     httponly=True, secure=True, samesite="strict", path="/")
     return resp
@@ -668,7 +777,7 @@ def api_login(request: Request, body: dict) -> JSONResponse:
 
 @app.post("/api/auth/logout")
 def api_logout(request: Request) -> JSONResponse:
-    webauth.destroy_session(request.cookies.get(webauth.COOKIE_NAME))
+    webauth.destroy_session(_session_token(request))
     resp = JSONResponse({"ok": True})
     resp.delete_cookie(webauth.COOKIE_NAME, path="/")
     return resp
@@ -683,7 +792,23 @@ def api_tree() -> JSONResponse:
     })
 
 
+@app.get("/api/app/manifest")
+def api_app_manifest() -> JSONResponse:
+    """Whole-library manifest for the native client's offline-first sync: one
+    entry per track with a change signature + tags (see browse.library_manifest).
+    Read-only; reachable by LAN guests and approved remote members. A large
+    library yields a multi-MB payload — this is a periodic sync call, not a
+    per-navigation one."""
+    return JSONResponse(browse.library_manifest(ROOT))
+
+
 # ── Album / tracks ────────────────────────────────────────────────────────────
+
+def _codec_label(path: Path) -> str:
+    """Human-facing codec name used by the Browse/Edit Codec column."""
+    suffix = path.suffix.lower()
+    return "Opus" if suffix == ".opus" else suffix.lstrip(".").upper()
+
 
 @app.get("/api/album")
 def api_album(path: str = Query(...)) -> JSONResponse:
@@ -691,12 +816,14 @@ def api_album(path: str = Query(...)) -> JSONResponse:
     if not album.is_dir():
         raise HTTPException(status_code=404, detail="album not found")
     tracks = []
-    for mp3 in sorted(album.glob("*.mp3")):
+    for mp3 in audio_files(album):
         tags = browse.read_tags(mp3)
         tracks.append({
             "path": str(mp3),
             "label": browse.track_label(tags, mp3.name),
+            "codec": _codec_label(mp3),
             **tags,
+            "rg": replaygain.read(mp3),   # player-side gain; None when untagged
         })
     return JSONResponse({"path": str(album), "tracks": tracks})
 
@@ -723,16 +850,87 @@ def api_albums() -> JSONResponse:
     return JSONResponse({"albums": browse.all_albums(ROOT)})
 
 
+# ── Collections (owner-curated album groups) ──────────────────────────────────
+# Browsing (the two GETs below) is guest-readable — they're in _GUEST_GET_PATHS.
+# Every mutation is a POST guarded by _require_owner, so it stays owner-only and
+# is unreachable from the LAN/internet by construction.
+
+@app.get("/api/collections")
+def api_collections() -> JSONResponse:
+    return JSONResponse({"collections": browse.all_collections(ROOT, settings_mod.load(ROOT))})
+
+
+@app.get("/api/collection")
+def api_collection(name: str = Query("")) -> JSONResponse:
+    cfg = settings_mod.load(ROOT)
+    albums, changed = browse.collection_albums(ROOT, cfg, name)
+    if changed:                                  # a renamed album was self-healed
+        settings_mod.save(ROOT, cfg)
+    return JSONResponse({"collection": name, "albums": albums})
+
+
+def _collection_mutation(request: Request, fn) -> JSONResponse:
+    """Owner-only load→mutate→save. *fn* takes the cfg and may raise ValueError
+    (→ 400). Returns the refreshed collection list."""
+    _require_owner(request)
+    cfg = settings_mod.load(ROOT)
+    try:
+        fn(cfg)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    settings_mod.save(ROOT, cfg)
+    return JSONResponse({"collections": browse.all_collections(ROOT, cfg)})
+
+
+@app.post("/api/collection/create")
+def api_collection_create(request: Request, body: dict) -> JSONResponse:
+    name = str((body or {}).get("name", ""))
+    return _collection_mutation(request, lambda cfg: browse.create_collection(cfg, name))
+
+
+@app.post("/api/collection/rename")
+def api_collection_rename(request: Request, body: dict) -> JSONResponse:
+    name = str((body or {}).get("name", ""))
+    new_name = str((body or {}).get("new_name", ""))
+    return _collection_mutation(request, lambda cfg: browse.rename_collection(cfg, name, new_name))
+
+
+@app.post("/api/collection/delete")
+def api_collection_delete(request: Request, body: dict) -> JSONResponse:
+    name = str((body or {}).get("name", ""))
+    return _collection_mutation(request, lambda cfg: browse.delete_collection(cfg, name))
+
+
+@app.post("/api/collection/add")
+def api_collection_add(request: Request, body: dict) -> JSONResponse:
+    _require_owner(request)
+    name = str((body or {}).get("name", ""))
+    album = _safe(str((body or {}).get("album_path", "")))
+    return _collection_mutation(request, lambda cfg: browse.add_to_collection(ROOT, cfg, name, album))
+
+
+@app.post("/api/collection/remove")
+def api_collection_remove(request: Request, body: dict) -> JSONResponse:
+    _require_owner(request)
+    name = str((body or {}).get("name", ""))
+    album = _safe(str((body or {}).get("album_path", "")))
+    return _collection_mutation(request, lambda cfg: browse.remove_from_collection(ROOT, cfg, name, album))
+
+
 # ── Audio streaming ───────────────────────────────────────────────────────────
+
+_TRACK_MEDIA_TYPE = {".mp3": "audio/mpeg", ".opus": "audio/ogg"}
+
 
 @app.get("/api/track")
 def api_track(request: Request, path: str = Query(...), cid: str = Query(None)) -> FileResponse:
-    mp3 = _safe(path)
-    if not (mp3.is_file() and mp3.suffix.lower() == ".mp3"):
+    track = _safe(path)
+    media_type = _TRACK_MEDIA_TYPE.get(track.suffix.lower())
+    if not (track.is_file() and media_type):
         raise HTTPException(status_code=404, detail="track not found")
-    _touch_presence(request, cid, track_path=str(mp3))
+    _touch_presence(request, cid, track_path=str(track))
     # FileResponse handles HTTP Range requests, so seeking/streaming work.
-    return FileResponse(mp3, media_type="audio/mpeg")
+    return FileResponse(track, media_type=media_type)
 
 
 def _album_dir(path: str) -> Path:
@@ -742,26 +940,97 @@ def _album_dir(path: str) -> Path:
     return album
 
 
+# codec -> (bitrate whitelist, live-stream mime, cached-file mime). The two
+# mimes differ where the live pipe and the cache use different containers:
+# aac pipes raw ADTS but caches .m4a; caf can't pipe (variable packet table
+# needs a seekable output) so its live phase streams the same Opus in Ogg.
+_STREAM_CODECS = {
+    "mp3":  (frozenset((128, 160, 192, 256, 320)), "audio/mpeg", "audio/mpeg"),
+    "opus": (frozenset((64, 96, 128, 160, 192)), "audio/ogg", "audio/ogg"),
+    "aac":  (frozenset((96, 128, 160, 192, 256)), "audio/aac", "audio/mp4"),
+    "caf":  (frozenset((64, 96, 128, 160, 192)), "audio/ogg", "audio/x-caf"),
+}
+
+
+def _stream_cache_dir() -> Path:
+    return settings_mod.settings_dir(ROOT) / "stream_cache"
+
+
+def _valid_transcode(codec: str, br: int) -> tuple[str, str]:
+    """Validate a transcode request; returns (live mime, cached-file mime)."""
+    bitrates, live_mime, file_mime = _STREAM_CODECS[codec]
+    if br not in bitrates:
+        raise HTTPException(status_code=400, detail="bad bitrate")
+    if codec in ("opus", "caf") and not album_stream.has_libopus():
+        raise HTTPException(status_code=400, detail="opus not available")
+    return live_mime, file_mime
+
+
 @app.get("/api/album_manifest")
-def api_album_manifest(path: str = Query(...)) -> JSONResponse:
+def api_album_manifest(path: str = Query(...), codec: str = Query("wav"),
+                       br: int = Query(0)) -> JSONResponse:
     """Per-track time offsets within the gapless stream — the client shim uses
-    these to fake per-track seek/next/prev/metadata over the single resource."""
-    return JSONResponse(album_stream.manifest(_album_dir(path)))
+    these to fake per-track seek/next/prev/metadata over the single resource.
+
+    With codec=opus|mp3 (+br) it also reports stream_ready — whether the cached
+    bounded transcode exists — and pre-warms the cache when it doesn't, so the
+    reliable Range-seekable variant is available as early as possible."""
+    album = _album_dir(path)
+    data = album_stream.manifest(album)
+    if codec in _STREAM_CODECS:
+        _valid_transcode(codec, br)
+        ready = album_stream.cache_ready(_stream_cache_dir(), album, codec, br)
+        if not ready:
+            album_stream.start_cache_encode(_stream_cache_dir(), album, codec, br)
+        data["stream_ready"] = ready
+    return JSONResponse(data)
 
 
 @app.get("/api/album_stream")
 def api_album_stream(request: Request, path: str = Query(...),
-                     cid: str = Query(None)) -> StreamingResponse:
-    """The whole album as one continuous, gapless WAV (PCM) stream for the
-    mobile player's 'stream mode'. Range-seekable (PCM is constant-rate, so byte
-    ↔ time is linear); we serve ranges ourselves since StreamingResponse, unlike
-    FileResponse, doesn't."""
+                     cid: str = Query(None), codec: str = Query("wav"),
+                     t: float = Query(0.0),
+                     br: int = Query(192)) -> StreamingResponse:
+    """The whole album as one continuous, gapless stream for the mobile
+    player's 'stream mode'.
+
+    codec=wav (default): PCM/WAV, Range-seekable (constant-rate, so byte ↔ time
+    is linear); we serve ranges ourselves since StreamingResponse, unlike
+    FileResponse, doesn't. codec=opus|mp3: the same gapless PCM re-encoded at
+    *br* kbps — a fraction of the bandwidth for remote/cellular clients. Once
+    the background cache encode has finished, the transcode is served as a
+    bounded Range-seekable file (FileResponse), which is what iOS needs for
+    reliable locked-screen playback + lock-screen duration/scrubbing; before
+    that it streams live from the encoder starting at second *t* (the client
+    seeks that unbounded variant by reopening at a new t). The client picks the
+    codec from its own playback support plus whoami's stream_opus capability
+    flag, so opus-without-libopus is a 400, not a silent fallback."""
     album = _album_dir(path)
     lay = album_stream.layout(album)
     total = lay["content_length"]
     if total <= album_stream._WAV_HEADER_SIZE:
         raise HTTPException(status_code=404, detail="album has no playable tracks")
     _touch_presence(request, cid, track_path=str(album))
+
+    if codec in _STREAM_CODECS:
+        live_mime, file_mime = _valid_transcode(codec, br)
+        cache_dir = _stream_cache_dir()
+        cached = album_stream.cache_path(cache_dir, album, codec, br)
+        if cached.is_file() and t <= 0:
+            try:
+                os.utime(cached)                 # LRU touch for prune_cache
+            except OSError:
+                pass
+            return FileResponse(cached, media_type=file_mime,
+                                headers={"Cache-Control": "no-store"})
+        album_stream.start_cache_encode(cache_dir, album, codec, br)
+        return StreamingResponse(
+            album_stream.iter_encoded(album, max(0.0, t), codec, br),
+            media_type=live_mime,
+            headers={"Accept-Ranges": "none", "Cache-Control": "no-store"},
+        )
+    if codec != "wav":
+        raise HTTPException(status_code=400, detail="bad codec")
 
     rng = request.headers.get("range")
     start, end, status = 0, total - 1, 200
@@ -962,18 +1231,18 @@ def _cover_response(album: Path) -> Response:
             if child.is_file() and child.suffix.lower() in _IMAGE_EXTS \
                     and child.stem.lower() == "cover":
                 return FileResponse(child)
-        mp3s = sorted(album.glob("*.mp3"))
-        target = mp3s[0] if mp3s else None
+        tracks = audio_files(album)
+        target = tracks[0] if tracks else None
     else:
-        target = album if album.suffix.lower() == ".mp3" else None
+        target = album if album.suffix.lower() in AUDIO_EXTENSIONS else None
 
     if target is not None and target.is_file():
         try:
-            from mutagen.id3 import ID3
-            apic = ID3(target, translate=False).getall("APIC")
-            if apic:
-                return Response(apic[0].data,
-                                media_type=apic[0].mime or "image/jpeg")
+            audio = tagio.open_audio(target)
+            cover = audio.get_cover() if audio is not None else None
+            if cover is not None:
+                data, mime = cover
+                return Response(data, media_type=mime or "image/jpeg")
         except Exception:
             pass
     raise HTTPException(status_code=404, detail="no cover art")
@@ -986,14 +1255,26 @@ def api_cover(path: str = Query(...)) -> Response:
 
 @app.get("/api/import/cover")
 def api_import_cover(path: str = Query(...)) -> Response:
-    """Cover for a to-be-imported album folder. Bounded to the active import source
-    dir (which lives outside ROOT, so _safe/api_cover can't be used)."""
+    """Default cover for a to-be-imported album folder, matching the importer's
+    priority: embedded art in a source track (FLAC/MP4/MP3/Opus) → a local folder
+    image (cover.*, Folder.*, any image). Bounded to the active import source dir
+    (which lives outside ROOT, so _safe/api_cover can't be used)."""
+    import import_tracks as imp
     target = Path(path).expanduser().resolve()
     if _IMPORT_SOURCE is None:
         raise HTTPException(status_code=404, detail="no active import")
     if target != _IMPORT_SOURCE and _IMPORT_SOURCE not in target.parents:
         raise HTTPException(status_code=403, detail="path outside import source")
-    return _cover_response(target)
+    if target.is_dir():
+        auds = sorted(p for p in target.iterdir()
+                      if p.is_file() and p.suffix.lower() in imp.IMPORT_AUDIO_EXTENSIONS)
+        emb = imp._first_embedded_cover(auds)
+        if emb and emb[0]:
+            return Response(emb[0], media_type=emb[1] or "image/jpeg")
+        c = imp._find_cover(target)
+        if c:
+            return FileResponse(c)
+    raise HTTPException(status_code=404, detail="no cover art")
 
 
 # ── Tag writes ────────────────────────────────────────────────────────────────
@@ -1053,9 +1334,10 @@ def _apply_album_art(album_dir: Path, data: bytes, mime: str) -> dict:
     cfg = settings_mod.load(ROOT)
     # Build an ALBUM node so we reuse browse's apply logic verbatim.
     album = browse.Node(browse.ALBUM, album_dir.name, album_dir)
-    album.children = browse._make_tracks(sorted(album_dir.glob("*.mp3")), album)
+    album.children = browse._make_tracks(audio_files(album_dir), album)
     updated, errors = browse.apply_art_to_album(
-        album, data, mime, cfg["cover_art"], cfg["cover_art_embed_size"])
+        album, data, mime, cfg["cover_art"], cfg["cover_art_embed_size"],
+        cfg.get("cover_art_jpeg_quality", 92))
     return {"updated": updated, "errors": errors}
 
 
@@ -1208,13 +1490,13 @@ def api_track_delete(body: TrackDelete) -> JSONResponse:
     (now-empty) album folder is removed and the artist pruned if it too is empty."""
     _require_idle()
     track = _safe(body.path)                            # rejects paths outside ROOT
-    if not track.is_file() or track.suffix.lower() != ".mp3":
+    if not track.is_file() or track.suffix.lower() not in AUDIO_EXTENSIONS:
         raise HTTPException(status_code=404, detail="track not found")
     album_dir = track.parent
     if album_dir == ROOT or album_dir.parent == ROOT:   # must sit inside an album folder
         raise HTTPException(status_code=400, detail="not a track in an album")
     track.unlink()
-    remaining = sorted(album_dir.glob("*.mp3"))
+    remaining = audio_files(album_dir)
     error = ""
     if remaining:
         _, error = browse.reorder_album(album_dir, remaining)
@@ -1269,6 +1551,9 @@ def _settings_response() -> dict:
     bg = _bg_file()
     cfg["background_present"] = bg.is_file()
     cfg["background_version"] = int(bg.stat().st_mtime) if bg.is_file() else 0
+    # The encode-profile registry for the settings UI (read-only; not persisted —
+    # save() only writes keys present in settings.DEFAULTS).
+    cfg["encoding_profiles"] = encoding.profiles_json()
     return cfg
 
 
@@ -1548,7 +1833,9 @@ def _set_password_cli() -> None:
 def main() -> None:
     global LAN_MODE, REMOTE_MODE, PROXY_SECRET, TRUSTED_PROXY
     parser = argparse.ArgumentParser(description="mp3tools web UI")
-    parser.add_argument("root", help="library root directory")
+    parser.add_argument("root", nargs="?",
+                        help="library root directory (optional with --desktop: "
+                             "the app reopens the last library, or asks for one)")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--lan", action="store_true",
@@ -1566,11 +1853,22 @@ def main() -> None:
                         help="open in a native window (requires pywebview)")
     args = parser.parse_args()
 
-    set_root(args.root)
-    if not ROOT.is_dir():
-        parser.error(f"not a directory: {ROOT}")
+    # Web serving needs a root up front. The desktop app doesn't: it reopens the
+    # library from its own config, and shows the picker when there is none (so a
+    # launcher entry with no arguments works).
+    root = args.root or (desktop.last_root() if args.desktop else "")
+    if root:
+        set_root(root)
+        if not ROOT.is_dir():
+            parser.error(f"not a directory: {ROOT}")
+        if args.desktop:
+            desktop.remember_root(ROOT)
+    elif not args.desktop:
+        parser.error("the following arguments are required: root")
 
     if args.set_password:
+        if not LIBRARY_READY:
+            parser.error("--set-password needs a library root")
         _set_password_cli()
         return
 
@@ -1589,22 +1887,11 @@ def main() -> None:
                          "(a long random string shared with the reverse proxy)")
         if not webauth.password_set():
             parser.error("--remote requires an access password — run "
-                         f"'python server.py {args.root} --set-password' first")
+                         f"'python server.py {ROOT} --set-password' first")
 
     url = f"http://{host}:{args.port}"
     if args.desktop:
-        import threading
-        import uvicorn
-        import webview  # pywebview
-        threading.Thread(
-            target=lambda: uvicorn.run(app, host=host, port=args.port,
-                                       log_level="warning",
-                                       timeout_keep_alive=65,
-                                       proxy_headers=False),
-            daemon=True,
-        ).start()
-        webview.create_window("mp3tools", url)
-        webview.start()
+        desktop.run(app, host, args.port)
     else:
         import uvicorn
         print(f"mp3tools web — serving {ROOT}\n  {url}")

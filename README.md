@@ -43,7 +43,7 @@ python import_tracks.py ~/Downloads/NewAlbum ~/Music
 | `musicbrainzngs`        | MusicBrainz metadata lookup for CD ripping         | `pip install musicbrainzngs`                         |
 | `discid` + `libdiscid0` | MusicBrainz disc ID from CD (preferred)            | `pip install discid` + `sudo apt install libdiscid0` |
 | `cdparanoia`            | CD audio extraction                                | `sudo apt install cdparanoia`                        |
-| `ffmpeg`                | WAV→FLAC and lossless decode for MP3 conversion    | `sudo apt install ffmpeg`                            |
+| `ffmpeg` (with `libopus`) | WAV→FLAC, lossless decode, and Opus encoding      | `sudo apt install ffmpeg`                            |
 | `lame`                  | Gapless MP3 encoding (correct encoder delay/padding) | `sudo apt install lame`                            |
 | `cd-discid`             | CDDB disc ID fallback (when discid unavailable)    | `sudo apt install cd-discid`                         |
 | `cd-info`               | CD-Text reading                                    | `sudo apt install libcdio-utils`                     |
@@ -64,7 +64,14 @@ The left nav switches between views:
 
 - **Browse** — the library by **Artists**, **Genres**, or **Albums**, with a
   built-in gapless player (plus an opt-in gapless streaming mode for phones,
-  under the header gear). Flip the header toggle to **Edit** mode to change
+  under the header gear, with a per-device stream-quality choice: lossless WAV,
+  a high-quality tier (Opus 160k / AAC 192k on Apple devices), a low-data tier
+  (Opus 96k / AAC 128k), or MP3 256k — the player bar always shows what's
+  actually streaming, and an experimental toggle serves Opus in Apple's CAF
+  container instead of AAC. Transcodes are cached server-side — pre-warmed the
+  moment you open an album — and served as seekable files once ready, so
+  locked-screen playback, lock-screen duration, and scrubbing work like the
+  WAV stream; until then the stream plays as WAV). Flip the header toggle to **Edit** mode to change
   anything in place: track titles/artists and album title/artist/year/genre
   auto-save as you edit, drag tracks to reorder (files are renumbered on disk),
   delete tracks or whole albums, and click the cover to search online sources,
@@ -74,28 +81,64 @@ The left nav switches between views:
 - **Access** — owner-only (remote mode): set the shared access password and
   approve, rename, or block the devices that have logged in.
 - **Audit** — read-only compliance scan, grouped by album with category labels.
-- **Standardize** — runs the full pipeline using your saved Settings. Interactive
-  steps (fill missing tags, confirm deletions, choose lossless bitrate) prompt
-  right in the browser.
+- **Standardize** — runs the full pipeline using your saved Settings, converting
+  any lossless files to the library's default [encoding profile](#encoding-profiles).
+  Interactive steps (fill missing tags, confirm deletions) prompt right in the browser.
 - **Import** — copy tracks from a dragged-in folder (or a server-side path) into
-  the library; review an editable preview (tags, cover art, lossless bitrate),
-  then import.
+  the library; review an editable preview (tags, cover art, [encode profile](#encoding-profiles)),
+  skip any unwanted albums, then import the rest.
 - **Import CD** — rip the disc in the server's optical drive to FLAC, look up
   metadata (MusicBrainz → gnudb → CD-Text), then review the same editable import
   preview before the tracks land in the library.
 - **Sync** — mirror selected artists/albums to a device: pick an auto-detected
   device, tick what to sync (tri-state per artist, expand for individual albums),
   preview the plan (files/bytes to copy & delete vs. free space), then run it.
-- **Settings** — edit every option (cover-art mode, preserve flags, art sources,
-  API keys) and save to `{root}/.mp3tools`.
+- **Settings** — edit every option (default import format/bitrate, cover-art mode,
+  preserve flags, art sources, API keys) and save to `{root}/.mp3tools`.
 
 Standardize, Import, Import CD and Sync run as background **jobs** with a live
 log; the browser polls each job and surfaces its prompts as dialogs. Only one
 operation runs at a time. Tag rules (ID3v2.3, `TPE2` album-artist, etc.) are
 enforced by the shared modules.
 
-Pass `--host`/`--port` to change the bind address, or `--desktop` (requires the
-`desktop` extra) to open in a native window instead of a browser tab.
+Pass `--host`/`--port` to change the bind address.
+
+### Desktop app (`--desktop`)
+
+```bash
+mp3tools --desktop            # reopens your last library (or asks for one)
+mp3tools ~/Music --desktop    # open this library and remember it
+```
+
+The same UI in a native window (requires the `desktop` extra). The library root is
+optional here: the app remembers it in `~/.config/mp3tools/desktop.json` and shows a
+picker on first run — click the library path in the header to switch to another one.
+Folder choosing is a real system dialog, and importing reads the chosen folder in
+place instead of uploading it.
+
+#### Menu / desktop launcher
+
+`packaging/mp3tools.desktop` is a standard desktop entry (no library argument — the
+app reopens the last one). To install it for your user, with the app's own icon:
+
+```bash
+# icon (scalable + raster sizes for the launcher)
+ICONS=~/.local/share/icons/hicolor
+install -Dm644 static/favicon.svg $ICONS/scalable/apps/mp3tools.svg
+for s in 48 64 128 256; do
+  convert -background none -density 384 static/favicon.svg -resize ${s}x${s} \
+          $ICONS/${s}x${s}/apps/mp3tools.png
+done
+
+# menu entry (absolute Exec path: a menu launcher may not have ~/.local/bin on PATH)
+APPS=~/.local/share/applications
+sed "s|^Exec=mp3tools|Exec=$(command -v mp3tools)|" packaging/mp3tools.desktop > $APPS/mp3tools.desktop
+update-desktop-database $APPS
+
+# optional: an icon on the desktop itself (must be executable, or XFCE/GNOME
+# will ask whether to trust it)
+install -m755 $APPS/mp3tools.desktop ~/Desktop/mp3tools.desktop
+```
 
 ### Sharing on the local network (read-only)
 
@@ -147,7 +190,7 @@ Runs up to 15 sequential fix steps. The core 13 steps always run; optional steps
 
 | Step | Name | Notes |
 |------|------|-------|
-| 0    | Convert lossless files | FLAC/ALAC → gapless MP3 (ffmpeg decode → lame encode; falls back to ffmpeg if lame is missing) |
+| 0    | Convert lossless files | FLAC/ALAC → the chosen [encoding profile](#encoding-profiles) (Opus, or gapless MP3 via ffmpeg decode → lame encode) |
 | 1    | Merge disc subfolders | Flattens CD1/CD2/… into the album folder, renumbers tracks |
 | 2    | Fix missing tags | Auto-fills Year from folder name; prompts for Album, Genre, Title |
 | 3    | Enforce ID3v2.3 | Strips ID3v1, downgrades ID3v2.4, converts TDRC→TYER |
@@ -180,9 +223,39 @@ Copies tracks from a source directory into the library:
 
 - Reads existing tags or infers them from filenames
 - Normalizes and sanitizes all tag values
-- Optionally converts FLAC/ALAC source files to gapless MP3 (ffmpeg decode → lame encode)
-- In the browser, shows an editable preview (tags, cover art, lossless bitrate)
+- Optionally converts FLAC/ALAC source files to the chosen [encoding profile](#encoding-profiles)
+  (Opus, or gapless MP3); lossy sources are copied as-is, never re-encoded
+- In the browser, shows an editable preview (tags, cover art, encode profile)
   before writing; on the CLI, prints a summary and proceeds non-interactively
+
+### Encoding profiles
+
+New lossless→lossy encodes (import and standardize step 0) are driven by named
+**encoding profiles** in `encoding.py`, chosen per album in the import preview or
+set as the library default in Settings (default **Opus 128**):
+
+| Profile | Format | Encoder | Use |
+|---------|--------|---------|-----|
+| Opus 192 | Opus | libopus VBR 192k | archival |
+| Opus 160 | Opus | libopus VBR 160k | transparent + |
+| Opus 128 | Opus | libopus VBR 128k | transparent (default) |
+| MP3 V0   | MP3  | lame `-V 0`      | transparent (default MP3) |
+| MP3 320  | MP3  | lame `--cbr -b 320` | maximum compatibility |
+
+Opus is the default because it is the best quality-per-byte at these sizes on
+modern players and Rockbox targets, and its Ogg container makes gapless inherent
+(pre-skip/end-trim are part of the format). The MP3 profiles remain for
+maximum-compatibility targets — encoded through the reference `lame` pipe so the
+LAME/Xing header carries real encoder delay/padding for gapless playback (V0 as
+well as CBR). Encode sources are always lossless (FLAC/ALAC/WAV); there is no
+lossy→lossy path. Because new imports default to Opus, libraries become mixed
+`.mp3`/`.opus` over time — audit and standardize treat both as first-class.
+
+Opus encodes at maximum encoder complexity (`compression_level 10`, pinned) in
+unconstrained VBR. Opus always operates at 48 kHz internally, so non-48k sources
+(most music is 44.1 kHz) are resampled during encoding; this uses the
+high-quality SoX resampler (`soxr`, 28-bit precision) when the ffmpeg build has
+libsoxr, otherwise ffmpeg's default resampler.
 
 ### CD Ripping (`rip_cd.py`)
 
@@ -226,6 +299,11 @@ Mirrors selected artist folders to a target device path. Auto-detects mounted
 devices, builds a copy/delete plan against the device, and applies it. Driven
 from the **Sync** view.
 
+> **Scope:** sync targets players that read a plain folder tree from mass
+> storage — Hiby and similar DAPs, Rockbox'd iPods, SD cards, USB drives.
+> Stock-firmware iPods are *not* supported: they ignore the file tree and
+> require an iTunesDB written by iTunes/gtkpod.
+
 ## Library Standard
 
 All files are required to comply with the rules in `standard.md`, which covers:
@@ -260,7 +338,8 @@ All files are required to comply with the rules in `standard.md`, which covers:
 | `sync_library.py`    | Device detection, sync planning, and mirroring               |
 | `fetch_art.py`       | Multi-source artwork search and download                     |
 | `rip_cd.py`          | CD ripping, disc ID, and metadata lookup                     |
-| `convert_lossless.py`| FLAC/ALAC → gapless MP3 (ffmpeg decode → lame encode)        |
+| `encoding.py`        | Named encode-profile registry (Opus + MP3); the single source of truth for lossless→lossy encodes |
+| `convert_lossless.py`| FLAC/ALAC → the chosen encode profile (Opus via libopus; gapless MP3 via ffmpeg decode → lame encode) |
 | `settings.py`        | Per-library settings (JSON stored as `{root}/.mp3tools`)     |
 | `chars.py`           | Shared character-normalization table                         |
 

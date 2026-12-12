@@ -17,7 +17,8 @@ from fastapi.testclient import TestClient
 import server
 from mutagen.id3 import ID3
 
-from conftest import make_flac as _make_flac, make_mp3 as _make_mp3, poll as _poll
+from conftest import (make_flac as _make_flac, make_mp3 as _make_mp3,
+                      make_opus as _make_opus, poll as _poll)
 
 pytestmark = pytest.mark.ffmpeg
 
@@ -109,6 +110,38 @@ def test_track_streams_audio(client):
 
 def test_track_rejects_outside_root(client):
     assert client.get("/api/track", params={"path": "/etc/passwd"}).status_code == 403
+
+
+@pytest.mark.opus
+def test_opus_album_browsable_searchable_playable(tmp_path):
+    """An imported .opus album must appear in Browse, be searchable, list with
+    real tags, and stream as audio/ogg (regression: browse/server were mp3-only)."""
+    album = tmp_path / "The Band" / "2019 - Rec"
+    album.mkdir(parents=True)
+    _make_opus(album / "01. The Band - Song One.opus", title="Song One",
+               artist="The Band", albumartist="The Band", album="Rec",
+               date="2019", genre="Rock", tracknumber="1")
+    server.set_root(tmp_path)
+    c = TestClient(server.app, client=("127.0.0.1", 12345))
+
+    tree = c.get("/api/tree").json()
+    assert tree["artists"], "opus album must appear in the tree"
+    album_path = tree["artists"][0]["children"][0]["path"]
+
+    alb = c.get("/api/album", params={"path": album_path}).json()
+    assert len(alb["tracks"]) == 1
+    t = alb["tracks"][0]
+    assert t["title"] == "Song One" and t["artist"] == "The Band"
+    assert t["path"].endswith(".opus")
+    assert t["codec"] == "Opus"
+
+    found = c.get("/api/search", params={"q": "song one"}).json()
+    assert any(x["path"].endswith(".opus") for x in found["tracks"])
+
+    r = c.get("/api/track", params={"path": t["path"]})
+    assert r.status_code == 200
+    assert r.headers["content-type"] == "audio/ogg"
+    assert r.headers.get("accept-ranges") == "bytes"
 
 
 # ── Search ────────────────────────────────────────────────────────────────────
@@ -220,6 +253,21 @@ def test_art_apply_rejects_non_http(client):
 def test_settings_roundtrip(client):
     client.post("/api/settings", json={"cover_art": "both"})
     assert client.get("/api/settings").json()["cover_art"] == "both"
+
+
+def test_settings_exposes_encoding_profiles(client):
+    cfg = client.get("/api/settings").json()
+    assert cfg["import_profile"] == "opus-128"                 # fresh-install default
+    assert [p["id"] for p in cfg["encoding_profiles"]] == [
+        "opus-192", "opus-160", "opus-128", "mp3-v0", "mp3-320"]
+
+
+def test_settings_import_profile_roundtrip(client):
+    client.post("/api/settings", json={"import_profile": "mp3-320"})
+    assert client.get("/api/settings").json()["import_profile"] == "mp3-320"
+    # An invalid profile falls back to the default on load.
+    client.post("/api/settings", json={"import_profile": "bogus"})
+    assert client.get("/api/settings").json()["import_profile"] == "opus-128"
 
 
 def test_theme_accent_setting(client):
@@ -582,12 +630,14 @@ def test_import_preview_serializes_new_fields(tmp_path, tmp_path_factory):
     _make_mp3(src / "song.mp3", TIT2="T", TPE1="A", TPE2="A", TALB="Al", TYER="2020", TRCK="1")
     server.set_root(tmp_path)
     c = TestClient(server.app, client=("127.0.0.1", 12345))
+    c.post("/api/settings", json={"import_profile": "mp3-320"})
 
     seen = {}
 
     def answer(prompt):
         if prompt["kind"] == "preview":
-            seen["default_bitrate"] = prompt.get("default_bitrate")
+            seen["default_profile"] = prompt.get("default_profile")
+            seen["profiles"] = prompt.get("profiles")
             seen["row0"] = prompt["entries"][0]
             return {"proceed": True, "entries": prompt["entries"]}
         if prompt["kind"] == "choice" and prompt["options"]:
@@ -596,9 +646,39 @@ def test_import_preview_serializes_new_fields(tmp_path, tmp_path_factory):
 
     jid = c.post("/api/jobs", json={"kind": "import", "source": str(src)}).json()["job_id"]
     assert _poll(c, jid, answer)["state"] == "done"
-    assert seen["default_bitrate"] == 320
+    assert seen["default_profile"] == "mp3-320"
+    assert [p["id"] for p in seen["profiles"]] == [
+        "opus-192", "opus-160", "opus-128", "mp3-v0", "mp3-320"]
     assert seen["row0"]["lossless"] is False
     assert "conflict" in seen["row0"]
+
+
+def test_import_preview_can_skip_one_album(tmp_path, tmp_path_factory):
+    src = tmp_path_factory.mktemp("multi_album_source")
+    _make_mp3(src / "keep" / "one.mp3", TIT2="One", TPE1="Band", TPE2="Band",
+              TALB="Keep", TYER="2020", TRCK="1")
+    _make_mp3(src / "drop" / "two.mp3", TIT2="Two", TPE1="Band", TPE2="Band",
+              TALB="Drop", TYER="2021", TRCK="1")
+    server.set_root(tmp_path)
+    c = TestClient(server.app, client=("127.0.0.1", 12345))
+
+    def answer(prompt):
+        if prompt["kind"] == "preview":
+            rows = prompt["entries"]
+            assert {row["album"] for row in rows} == {"Keep", "Drop"}
+            for row in rows:
+                row["skip"] = row["album"] == "Drop"
+            return {"proceed": True, "entries": rows}
+        if prompt["kind"] == "choice" and prompt["options"]:
+            return prompt["options"][0]["key"]
+        return ""
+
+    jid = c.post("/api/jobs", json={"kind": "import", "source": str(src)}).json()["job_id"]
+    job = _poll(c, jid, answer)
+    assert job["state"] == "done", job.get("error")
+    assert list((tmp_path / "Band" / "2020 - Keep").glob("*.mp3"))
+    assert not (tmp_path / "Band" / "2021 - Drop").exists()
+    assert any("Skipped : 1" in line for line in job["log"])
 
 
 def test_import_conflict_skip_and_add(tmp_path, tmp_path_factory):
@@ -634,7 +714,7 @@ def test_import_conflict_skip_and_add(tmp_path, tmp_path_factory):
     assert len(list(dest.glob("*.mp3"))) == 2           # added: appended
 
 
-def test_import_lossless_bitrate_not_dropped(tmp_path, tmp_path_factory):
+def test_import_lossless_profile_not_dropped(tmp_path, tmp_path_factory):
     src = tmp_path_factory.mktemp("flacsrc")
     _make_flac(src / "track.flac", title="Song", artist="Band",
                albumartist="Band", album="FlacAlbum", date="2019", tracknumber="1")
@@ -645,8 +725,9 @@ def test_import_lossless_bitrate_not_dropped(tmp_path, tmp_path_factory):
         if prompt["kind"] == "preview":
             rows = prompt["entries"]
             assert rows[0]["lossless"] is True
+            assert any(p["id"] == "mp3-320" for p in prompt["profiles"])
             for r in rows:
-                r["bitrate"] = 128
+                r["profile"] = "mp3-320"
             return {"proceed": True, "entries": rows}
         if prompt["kind"] == "choice" and prompt["options"]:
             return prompt["options"][0]["key"]
@@ -655,7 +736,7 @@ def test_import_lossless_bitrate_not_dropped(tmp_path, tmp_path_factory):
     jid = c.post("/api/jobs", json={"kind": "import", "source": str(src)}).json()["job_id"]
     assert _poll(c, jid, answer)["state"] == "done"
     imported = list(tmp_path.rglob("*.mp3"))
-    assert imported, "lossless entry must import (not be dropped) when a bitrate is set"
+    assert imported, "lossless entry must import (not be dropped) when a profile is set"
 
 
 def test_import_art_none_writes_placeholder(tmp_path, tmp_path_factory):
@@ -862,3 +943,312 @@ def test_guest_settings_sanitized(client, guest):
     assert "art_sources" not in body
     assert "art_source_order" not in body
     assert not any(s in k.lower() for k in body for s in ("token", "key", "secret"))
+
+
+# ── Collections ───────────────────────────────────────────────────────────────
+
+def _album_path(client):
+    return client.get("/api/tree").json()["artists"][0]["children"][0]["path"]
+
+
+def test_collections_owner_crud(client):
+    assert client.get("/api/collections").json()["collections"] == []
+
+    r = client.post("/api/collection/create", json={"name": "Faves"})
+    assert r.status_code == 200
+    assert [c["name"] for c in r.json()["collections"]] == ["Faves"]
+
+    album = _album_path(client)
+    r = client.post("/api/collection/add", json={"name": "Faves", "album_path": album})
+    assert r.status_code == 200
+    assert r.json()["collections"][0]["count"] == 1
+
+    data = client.get("/api/collection", params={"name": "Faves"}).json()
+    assert data["collection"] == "Faves"
+    assert len(data["albums"]) == 1
+    assert data["albums"][0]["album_path"] == album
+
+    r = client.post("/api/collection/remove", json={"name": "Faves", "album_path": album})
+    assert r.json()["collections"][0]["count"] == 0
+
+    client.post("/api/collection/rename", json={"name": "Faves", "new_name": "Best"})
+    assert [c["name"] for c in client.get("/api/collections").json()["collections"]] == ["Best"]
+
+    client.post("/api/collection/delete", json={"name": "Best"})
+    assert client.get("/api/collections").json()["collections"] == []
+
+
+def test_collection_create_duplicate_400(client):
+    client.post("/api/collection/create", json={"name": "Faves"})
+    r = client.post("/api/collection/create", json={"name": "faves"})
+    assert r.status_code == 400
+
+
+def test_collection_add_outside_library_403(client):
+    client.post("/api/collection/create", json={"name": "Faves"})
+    r = client.post("/api/collection/add", json={"name": "Faves", "album_path": "/etc"})
+    assert r.status_code == 403         # _safe rejects paths outside the library root
+
+
+def test_collection_persists_to_settings(client, tmp_path):
+    import settings as settings_mod
+    client.post("/api/collection/create", json={"name": "Faves"})
+    assert [c["name"] for c in settings_mod.load(tmp_path)["collections"]] == ["Faves"]
+
+
+def test_guest_can_browse_collections(client, guest):
+    client.post("/api/collection/create", json={"name": "Faves"})
+    client.post("/api/collection/add", json={"name": "Faves", "album_path": _album_path(client)})
+    assert guest.get("/api/collections").status_code == 200
+    data = guest.get("/api/collection", params={"name": "Faves"}).json()
+    assert len(data["albums"]) == 1
+
+
+@pytest.mark.parametrize("path,body", [
+    ("/api/collection/create", {"name": "X"}),
+    ("/api/collection/rename", {"name": "Faves", "new_name": "Y"}),
+    ("/api/collection/delete", {"name": "Faves"}),
+    ("/api/collection/add", {"name": "Faves", "album_path": "x"}),
+    ("/api/collection/remove", {"name": "Faves", "album_path": "x"}),
+])
+def test_guest_blocked_from_collection_mutations(guest, path, body):
+    assert guest.post(path, json=body).status_code in (401, 403)
+
+
+def test_collection_add_many_accumulates(tmp_path):
+    # The in-collection picker fires one /add per selected album; every one must
+    # land (guards the contract the picker depends on).
+    for i in range(5):
+        album = tmp_path / f"Artist {i}" / f"200{i} - Album {i}"
+        album.mkdir(parents=True)
+        _make_mp3(album / "01. a - b.mp3")
+    server.set_root(tmp_path)
+    c = TestClient(server.app, client=("127.0.0.1", 12345))
+    c.post("/api/collection/create", json={"name": "Mix"})
+
+    paths = [a["album_path"] for a in c.get("/api/albums").json()["albums"]]
+    assert len(paths) == 5
+    for p in paths:
+        assert c.post("/api/collection/add",
+                      json={"name": "Mix", "album_path": p}).status_code == 200
+    assert len(c.get("/api/collection", params={"name": "Mix"}).json()["albums"]) == 5
+
+
+# ── Gapless album stream: transcoded (codec=mp3) variant ─────────────────────
+
+def test_album_stream_mp3_codec(client):
+    tree = client.get("/api/tree").json()
+    album = tree["artists"][0]["children"][0]["path"]
+
+    r = client.get("/api/album_stream", params={"path": album, "codec": "mp3"})
+    assert r.status_code == 200
+    assert r.headers["content-type"] == "audio/mpeg"
+    assert r.headers.get("accept-ranges") == "none"
+    assert len(r.content) > 1000
+
+    # Mid-stream start point.
+    r2 = client.get("/api/album_stream",
+                    params={"path": album, "codec": "mp3", "t": 0.5})
+    assert r2.status_code == 200 and 0 < len(r2.content) < len(r.content)
+
+    # Bad codec / bitrate are rejected.
+    assert client.get("/api/album_stream",
+                      params={"path": album, "codec": "ogg"}).status_code == 400
+    assert client.get("/api/album_stream",
+                      params={"path": album, "codec": "mp3", "br": 999}).status_code == 400
+
+
+def test_album_stream_opus_codec(client):
+    import album_stream
+    tree = client.get("/api/tree").json()
+    album = tree["artists"][0]["children"][0]["path"]
+
+    r = client.get("/api/album_stream",
+                   params={"path": album, "codec": "opus", "br": 96})
+    if album_stream.has_libopus():
+        assert r.status_code == 200
+        assert r.headers["content-type"] == "audio/ogg"
+        assert r.content[:4] == b"OggS"
+    else:
+        assert r.status_code == 400
+
+    # opus has its own bitrate whitelist (96 valid there, not for mp3).
+    assert client.get("/api/album_stream",
+                      params={"path": album, "codec": "mp3", "br": 96}).status_code == 400
+    assert client.get("/api/album_stream",
+                      params={"path": album, "codec": "opus", "br": 999}).status_code == 400
+
+
+def test_whoami_reports_opus_capability(client):
+    import album_stream
+    who = client.get("/api/whoami").json()
+    assert who["stream_opus"] is album_stream.has_libopus()
+
+
+def test_album_stream_mp3_guest_allowed(client, guest):
+    """Members/LAN guests stream albums read-only; the mp3 variant must be
+    reachable for them like the wav one."""
+    tree = client.get("/api/tree").json()
+    album = tree["artists"][0]["children"][0]["path"]
+    r = guest.get("/api/album_stream", params={"path": album, "codec": "mp3"})
+    assert r.status_code == 200
+
+
+def test_transcode_becomes_bounded_once_cached(client):
+    """Manifest pre-warms the cache; once ready, the transcode is served as a
+    bounded Range-seekable file — iOS lock-screen reliability parity with WAV."""
+    import album_stream
+    tree = client.get("/api/tree").json()
+    album = tree["artists"][0]["children"][0]["path"]
+
+    # Manifest with codec/br reports readiness and kicks the background encode.
+    m = client.get("/api/album_manifest",
+                   params={"path": album, "codec": "mp3", "br": 192}).json()
+    assert m["stream_ready"] is False
+
+    cache_dir = server._stream_cache_dir()
+    deadline = time.time() + 30
+    while time.time() < deadline and not album_stream.cache_ready(
+            cache_dir, Path(album), "mp3", 192):
+        time.sleep(0.05)
+    assert album_stream.cache_ready(cache_dir, Path(album), "mp3", 192)
+
+    m = client.get("/api/album_manifest",
+                   params={"path": album, "codec": "mp3", "br": 192}).json()
+    assert m["stream_ready"] is True
+
+    # Full response now bounded: Content-Length present, ranges accepted.
+    r = client.get("/api/album_stream",
+                   params={"path": album, "codec": "mp3", "br": 192})
+    assert r.status_code == 200
+    assert "content-length" in r.headers
+    assert r.headers.get("accept-ranges") == "bytes"
+    total = int(r.headers["content-length"])
+
+    r206 = client.get("/api/album_stream",
+                      params={"path": album, "codec": "mp3", "br": 192},
+                      headers={"Range": "bytes=0-999"})
+    assert r206.status_code == 206
+    assert len(r206.content) == 1000
+    assert r206.headers["content-range"] == f"bytes 0-999/{total}"
+
+    # A mid-stream t still gets the live (unbounded) variant for recovery.
+    rt = client.get("/api/album_stream",
+                    params={"path": album, "codec": "mp3", "br": 192, "t": 0.5})
+    assert rt.status_code == 200
+    assert rt.headers.get("accept-ranges") == "none"
+
+
+def test_album_stream_aac_and_caf_codecs(client):
+    import album_stream
+    tree = client.get("/api/tree").json()
+    album = tree["artists"][0]["children"][0]["path"]
+
+    # AAC live phase: ADTS with audio/aac.
+    r = client.get("/api/album_stream",
+                   params={"path": album, "codec": "aac", "br": 192})
+    assert r.status_code == 200
+    assert r.headers["content-type"] == "audio/aac"
+    assert r.content[0] == 0xFF
+
+    # CAF live phase: Ogg bytes (same Opus packets) until the cache exists.
+    r = client.get("/api/album_stream",
+                   params={"path": album, "codec": "caf", "br": 96})
+    if album_stream.has_libopus():
+        assert r.status_code == 200
+        assert r.content[:4] == b"OggS"
+        # Once cached, the bounded response is the CAF file.
+        cache_dir = server._stream_cache_dir()
+        deadline = time.time() + 30
+        while time.time() < deadline and not album_stream.cache_ready(
+                cache_dir, Path(album), "caf", 96):
+            time.sleep(0.05)
+        r2 = client.get("/api/album_stream",
+                        params={"path": album, "codec": "caf", "br": 96})
+        assert r2.headers["content-type"] == "audio/x-caf"
+        assert r2.headers.get("accept-ranges") == "bytes"
+        assert r2.content[:4] == b"caff"
+    else:
+        assert r.status_code == 400
+
+    # Per-codec bitrate whitelists hold for the new codecs too.
+    assert client.get("/api/album_stream",
+                      params={"path": album, "codec": "aac", "br": 64}).status_code == 400
+    assert client.get("/api/album_stream",
+                      params={"path": album, "codec": "caf", "br": 256}).status_code == 400
+
+
+# ── Native-app API: library manifest + bearer-token auth ─────────────────────
+
+def test_app_manifest_shape_and_reachable_by_guest(client, guest):
+    m = client.get("/api/app/manifest")
+    assert m.status_code == 200
+    data = m.json()
+    assert data["count"] == 1
+    t = data["tracks"][0]
+    for k in ("rel", "path", "album_rel", "size", "sig", "artist", "album",
+              "title", "track", "year", "genre", "duration", "bitrate"):
+        assert k in t, f"missing {k}"
+    assert t["rel"].endswith("Silent Night.mp3")
+    assert not t["rel"].startswith("/")          # rel is the portable id
+    assert t["title"] == "Silent Night"
+    assert "-" in t["sig"]                         # size-mtime change token
+    # Read-only sync surface — LAN guests reach it too.
+    assert guest.get("/api/app/manifest").status_code == 200
+
+
+def test_app_manifest_sig_changes_on_edit(client):
+    before = client.get("/api/app/manifest").json()["tracks"][0]
+    track = before["path"]
+    assert client.post("/api/tags",
+                       json={"path": track, "updates": {"TIT2": "Changed"}}).status_code == 200
+    after = next(t for t in client.get("/api/app/manifest").json()["tracks"]
+                 if t["path"] == track)
+    assert after["sig"] != before["sig"]          # client re-downloads on change
+    assert after["title"] == "Changed"
+
+
+def _proxied(secret, token=None):
+    """Headers of a request arriving through the trusted reverse proxy, optionally
+    carrying a native-client bearer token."""
+    h = {"x-mp3tools-proxy": secret, "x-forwarded-for": "203.0.113.7"}
+    if token:
+        h["authorization"] = "Bearer " + token
+    return h
+
+
+def test_app_bearer_token_auth_flow(client, monkeypatch):
+    import webauth
+    monkeypatch.setattr(server, "REMOTE_MODE", True)
+    monkeypatch.setattr(server, "PROXY_SECRET", "s3cret")
+    webauth.set_password("hunter2")
+
+    # Login through the proxy → token in the body; a new device is pending.
+    login = client.post("/api/auth/login", headers=_proxied("s3cret"),
+                        json={"password": "hunter2", "cid": "app-dev-1",
+                              "device_name": "iPhone"})
+    assert login.status_code == 200
+    tok = login.json()["token"]
+    assert tok and login.json()["role"] == "pending"
+
+    # A pending device can't read the library yet.
+    assert client.get("/api/app/manifest",
+                      headers=_proxied("s3cret", tok)).status_code == 403
+    # A bogus token is anonymous → login required.
+    assert client.get("/api/app/manifest",
+                      headers=_proxied("s3cret", "nope")).status_code == 401
+
+    # Owner approves the device (loopback + no proxy header = owner).
+    assert client.post("/api/admin/access/approve",
+                       json={"cid": "app-dev-1"}).status_code == 200
+
+    # Now the Bearer token reads the manifest as a member.
+    r = client.get("/api/app/manifest", headers=_proxied("s3cret", tok))
+    assert r.status_code == 200 and r.json()["count"] == 1
+    assert client.get("/api/whoami",
+                      headers=_proxied("s3cret", tok)).json()["role"] == "member"
+
+    # Security invariant: an approved remote member is read-only — never mutates.
+    track = r.json()["tracks"][0]["path"]
+    assert client.post("/api/tags", headers=_proxied("s3cret", tok),
+                       json={"path": track, "updates": {"TIT2": "x"}}).status_code == 403

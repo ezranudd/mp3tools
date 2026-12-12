@@ -188,16 +188,49 @@ def read_cdtext(device: str | Path) -> dict | None:
 
 # ── MusicBrainz lookup ────────────────────────────────────────────────────────
 
-def lookup_musicbrainz(disc_id: str) -> dict | None:
+def _medium_track_titles(medium: dict) -> list[str]:
+    titles: list[str] = []
+    for track in medium.get("track-list", []):
+        if str(track.get("position", "1")) == "0":
+            continue  # data/pregap track
+        titles.append(track.get("recording", {}).get("title", ""))
+    return titles
+
+
+def _select_medium(media: list[dict], disc_id: str, expected_tracks: int = 0) -> dict:
+    """Pick the medium (disc) matching *this physical disc* in a multi-disc release.
+
+    A MusicBrainz release for a 2-CD album lists **both** discs in medium-list, so
+    the caller must not flatten them — that made disc 2 show disc 1's tracklisting.
+    Match by the queried disc id first, then by track count, else fall back to the
+    first medium (the common single-disc case).
+    """
+    if not media:
+        return {}
+    for med in media:                      # 1) the medium carrying this disc id
+        for d in med.get("disc-list", []) or []:
+            if d.get("id") == disc_id:
+                return med
+    if expected_tracks:                    # 2) the medium whose length matches
+        for med in media:
+            if len(_medium_track_titles(med)) == expected_tracks:
+                return med
+    return media[0]                        # 3) single-disc release / give up
+
+
+def lookup_musicbrainz(disc_id: str, expected_tracks: int = 0) -> dict | None:
     """
     Look up disc_id on MusicBrainz (requires: pip install musicbrainzngs).
-    Returns {"artist", "album", "year", "genre", "tracks": [title, ...]}, or None.
+    Returns {"artist", "album", "year", "genre", "tracks": [title, ...],
+    "disc", "disc_total"}, or None. For multi-disc releases, only the medium
+    matching this physical disc is used (see _select_medium).
     """
     try:
         import musicbrainzngs  # type: ignore
-        musicbrainzngs.set_useragent("mp3tools", "1.0", "")
+        # MusicBrainz 503s requests whose User-Agent carries no contact part.
+        musicbrainzngs.set_useragent("mp3tools", "1.0.0", "self-hosted music library manager")
         result = musicbrainzngs.get_releases_by_discid(
-            disc_id, includes=["artists", "recordings"],
+            disc_id, includes=["artists", "recordings", "discids"],
         )
     except ImportError:
         return None
@@ -216,14 +249,14 @@ def lookup_musicbrainz(disc_id: str) -> dict | None:
     m = re.search(r"\b(19\d{2}|20\d{2})\b", rel.get("date", ""))
     year = m.group(1) if m else ""
 
-    tracks: list[str] = []
-    for medium in rel.get("medium-list", []):
-        for track in medium.get("track-list", []):
-            if str(track.get("position", "1")) == "0":
-                continue
-            tracks.append(track.get("recording", {}).get("title", ""))
+    media = rel.get("medium-list", []) or []
+    medium = _select_medium(media, disc_id, expected_tracks)
+    tracks = _medium_track_titles(medium)
+    disc_no = str(medium.get("position", "") or "")
 
-    return {"artist": artist, "album": album, "year": year, "genre": "", "tracks": tracks}
+    return {"artist": artist, "album": album, "year": year, "genre": "",
+            "tracks": tracks, "disc": disc_no,
+            "disc_total": str(len(media)) if len(media) > 1 else ""}
 
 
 # ── gnudb (CDDB) lookup ───────────────────────────────────────────────────────
@@ -393,33 +426,30 @@ _TRACK_START_RE = re.compile(r"track\s*0*(\d+)\.cdda", re.IGNORECASE)
 
 # ── Main entry point ──────────────────────────────────────────────────────────
 
-def rip(device: str | Path, dest_dir: Path, *,
-        log_fn=None, progress_fn=None, cancel_event=None) -> bool:
-    """
-    Rip the CD in `device` to FLAC files in `dest_dir`, writing stub Vorbis
-    tags from MusicBrainz when a match is found.
+def _cdparanoia_track_count(device: str) -> int:
+    """Fallback track count via `cdparanoia -Q` (TOC query) when no disc-id tool
+    is installed. Counts the per-track rows in cdparanoia's TOC table."""
+    try:
+        result = subprocess.run(
+            ["cdparanoia", "-Q", "-d", device],
+            capture_output=True, text=True, timeout=30,
+        )
+    except Exception:
+        return 0
+    # cdparanoia prints the TOC to stderr; track rows look like "  1.   12345 [..]".
+    return sum(1 for line in (result.stderr or "").splitlines()
+               if re.match(r"\s*\d+\.\s", line))
 
-    log_fn(str)                   – called for each status/log line
-    progress_fn(track, total, pct)
-      pct 0–100  : sector-level ripping progress for this track
-      pct -1     : WAV→FLAC conversion phase (track/total = files done/total)
-    cancel_event : threading.Event — set by caller to abort; subprocess is killed
 
-    Returns True if at least one FLAC was produced.
+def read_disc(device: str | Path, *, log_fn=None) -> tuple[dict | None, int, list[int]]:
+    """Read the disc TOC and look up metadata (MusicBrainz → gnudb → CD-Text).
+
+    This is the fast, ripping-free half of the CD import: the caller can present
+    the proposed metadata for editing *before* committing to the long rip.
+    Returns (meta, total_tracks, track_lengths_in_sectors). `meta` is None when no
+    online/CD-Text match is found (the caller supplies tags manually).
     """
     device = str(device)
-
-    if not shutil.which("cdparanoia"):
-        _log(log_fn, "ERROR: cdparanoia not installed.")
-        _log(log_fn, "  Install: sudo apt install cdparanoia")
-        return False
-
-    if not shutil.which("ffmpeg"):
-        _log(log_fn, "ERROR: ffmpeg not installed.")
-        _log(log_fn, "  Install: sudo apt install ffmpeg")
-        return False
-
-    # ── Disc TOC, MusicBrainz, gnudb, and CD-Text metadata ───────────────────
     _log(log_fn, "Reading disc...")
     mb_disc_id, cddb_toc, track_lengths = read_disc_toc(device)
     meta: dict | None = None
@@ -431,10 +461,12 @@ def rip(device: str | Path, dest_dir: Path, *,
 
     if mb_disc_id:
         _log(log_fn, "Looking up MusicBrainz...")
-        meta = lookup_musicbrainz(mb_disc_id)
+        meta = lookup_musicbrainz(mb_disc_id, expected_tracks=len(track_lengths))
         if meta:
             suffix = f" ({meta['year']})" if meta.get("year") else ""
-            _log(log_fn, f"MusicBrainz: {meta['artist']} – {meta['album']}{suffix}")
+            disc = (f" [disc {meta['disc']}/{meta['disc_total']}]"
+                    if meta.get("disc") and meta.get("disc_total") else "")
+            _log(log_fn, f"MusicBrainz: {meta['artist']} – {meta['album']}{suffix}{disc}")
         else:
             _log(log_fn, "No MusicBrainz match")
 
@@ -457,10 +489,50 @@ def rip(device: str | Path, dest_dir: Path, *,
                          else "CD-Text: partial data found")
         else:
             _log(log_fn, "No CD-Text on disc")
-            _log(log_fn, "Tags will be prompted during import")
 
-    if track_lengths:
-        _log(log_fn, f"Disc: {len(track_lengths)} track(s) detected")
+    # Prefer the disc-id track count; fall back to the metadata track list, then to
+    # a direct cdparanoia TOC query so this works even without a disc-id tool.
+    total = len(track_lengths) or len((meta or {}).get("tracks", [])) \
+        or _cdparanoia_track_count(device)
+    if total:
+        _log(log_fn, f"Disc: {total} track(s) detected")
+    return meta, total, track_lengths
+
+
+def rip(device: str | Path, dest_dir: Path, *,
+        meta: dict | None = None, track_lengths: list[int] | None = None,
+        log_fn=None, progress_fn=None, cancel_event=None) -> bool:
+    """
+    Rip the CD in `device` to FLAC files in `dest_dir`, writing stub Vorbis tags
+    from `meta` (looked up here if not supplied).
+
+    meta / track_lengths          – pre-fetched via read_disc(); when omitted the
+                                     lookup runs here (standalone/back-compat use).
+    log_fn(str)                   – called for each status/log line
+    progress_fn(done, total, phase)
+      done  : float — tracks completed (fractional within the current track)
+      total : int   — total tracks on the disc
+      phase : "rip" | "convert"
+    cancel_event : threading.Event — set by caller to abort; subprocess is killed
+
+    Returns True if at least one FLAC was produced.
+    """
+    device = str(device)
+
+    if not shutil.which("cdparanoia"):
+        _log(log_fn, "ERROR: cdparanoia not installed.")
+        _log(log_fn, "  Install: sudo apt install cdparanoia")
+        return False
+
+    if not shutil.which("ffmpeg"):
+        _log(log_fn, "ERROR: ffmpeg not installed.")
+        _log(log_fn, "  Install: sudo apt install ffmpeg")
+        return False
+
+    # Metadata/TOC: use what the caller already fetched, else look it up now.
+    if track_lengths is None:
+        meta, _total, track_lengths = read_disc(device, log_fn=log_fn)
+    total_tracks = len(track_lengths) or len((meta or {}).get("tracks", []))
     _log(log_fn, "")
 
     # ── Rip with cdparanoia -B (batch mode, one WAV per track) ───────────────
@@ -487,27 +559,30 @@ def rip(device: str | Path, dest_dir: Path, *,
                 if not line:
                     continue
 
-                # Sector-progress counter — update log bar, don't emit a new line
+                # Sector-progress counter — refines the current track's fraction
+                # (only when disc-id gave us per-track sector lengths).
                 m = _SECTOR_RE.match(line.lstrip())
                 if m:
-                    if progress_fn and current_track > 0 and track_lengths:
+                    if (progress_fn and current_track > 0
+                            and current_track <= len(track_lengths)):
                         sector  = int(m.group(1))
                         total_s = max(1, track_lengths[current_track - 1])
-                        pct     = min(100, int(100 * sector / total_s))
-                        if pct > 0:
-                            progress_fn(current_track,
-                                        len(track_lengths),
-                                        pct)
+                        pct     = min(1.0, sector / total_s)
+                        progress_fn((current_track - 1) + pct,
+                                    total_tracks, "rip")
                     continue
 
-                # Track-start announcement ("outputting to track01.cdda.wav")
+                # Track-start announcement ("outputting to track01.cdda.wav").
+                # current_track just started, so current_track-1 are complete.
                 m = _TRACK_START_RE.search(line)
                 if m:
                     current_track = int(m.group(1))
                     if current_track == 0:
                         continue  # pregap — not a real track
-                    total_t = len(track_lengths) or current_track
+                    total_t = total_tracks or current_track
                     _log(log_fn, f"  Ripping track {current_track}/{total_t}...")
+                    if progress_fn:
+                        progress_fn(current_track - 1, total_t, "rip")
                     continue
 
                 if "cdparanoia" not in line.lower():
@@ -521,6 +596,10 @@ def rip(device: str | Path, dest_dir: Path, *,
     if cancelled:
         _log(log_fn, "Rip cancelled.")
         return False
+
+    # All tracks read → the rip phase is complete (100% of its half of the bar).
+    if progress_fn and total_tracks:
+        progress_fn(total_tracks, total_tracks, "rip")
 
     if rc != 0:
         _log(log_fn, f"WARNING: cdparanoia exited {rc} (some sectors may be damaged)")
@@ -548,6 +627,8 @@ def rip(device: str | Path, dest_dir: Path, *,
             _log(log_fn, "Conversion cancelled.")
             break
 
+        if progress_fn:
+            progress_fn(i - 1, total, "convert")
         m = re.search(r"(\d+)", wav.stem)
         track_num = int(m.group(1)) if m else i
         flac = dest_dir / f"track{track_num:02d}.flac"
@@ -555,11 +636,16 @@ def rip(device: str | Path, dest_dir: Path, *,
 
         if _wav_to_flac(wav, flac, log_fn):
             wav.unlink()
-            if meta:
-                _write_flac_tags(flac, track_num, total, meta)
+            # Always stamp the track number (even with no metadata match) so the
+            # importer orders the files stably; artist/album/title ride along when
+            # a lookup succeeded.
+            _write_flac_tags(flac, track_num, total, meta or {})
             flacs.append(flac)
         else:
             _log(log_fn, f"  ERROR converting {wav.name}")
+
+    if progress_fn and flacs:
+        progress_fn(total, total, "convert")
 
     if not flacs:
         _log(log_fn, "ERROR: no FLAC files produced")

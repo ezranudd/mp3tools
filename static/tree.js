@@ -5,18 +5,19 @@ import { jget, jpost, toast, escapeHtml, escapeAttr, enableRowDrag, fmtDurationL
          setPlaceholder, openModal, closeModal } from "./util.js";
 import { isEdit, onModeChange } from "./mode.js";
 import { isBusy, subscribeJob } from "./jobs.js";
-import { playAlbum, subscribe as subscribePlayer, getCurrentPath } from "./player.js";
+import { playAlbum, prewarmStream, subscribe as subscribePlayer, getCurrentPath } from "./player.js";
 import * as edit from "./edit.js";
 
 let CURRENT = null;   // selected artist: { kind: "artist", path }
 let TREE = [];        // artist nodes from /api/tree
 let GENRES = [];      // [{genre, count}] from /api/genres
-let rootEl;           // the #view container (holds #browseSelect + #tree + #detail)
+let COLLECTIONS = []; // [{name, count}] from /api/collections
+let rootEl;           // the #view container (holds #tree + #detail)
 let treeEl, indexEl, detailEl;
 let subscribed = false;
 let pendingReveal = null;   // { artist_path, album_path, track_path? } from search
-let browseMode = "artists"; // artists | genres | albums — which the left pane shows
-let browseLevel = "select"; // select | index | detail (mobile drill-down level)
+let browseMode = "artists"; // artists | genres | albums | collections — which the left pane shows
+let browseLevel = "index";  // index | detail (mobile drill-down level within a view)
 // Shared album grid (used by both the Genres mode and the Albums mode).
 let gridAlbums = [];        // albums in the current grid
 let gridKind = "";          // "genre" | "albums" — what the grid is showing
@@ -28,31 +29,38 @@ let albumsDrilled = false;  // drilled into an artist from the Albums grid (Back
 // Ask Browse to jump to an album/track once it's (re)mounted.
 export function requestReveal(target) { pendingReveal = target; }
 
-// Mobile drill-down: Browse has three levels — select (choose Artists/Genres/Albums),
-// index (the chosen list), detail (album list / grid). On desktop the levels
-// are visual no-ops (tabs + index + detail all show); the classes only drive the
-// mobile CSS and the floating back FAB (which lives outside #view, so it keys off
-// the body mirror). setLevel reflects the level as show-index / show-detail classes.
+// Mobile drill-down: each Browse view has two levels — index (the list:
+// artists/genres/collections) and detail (album list / grid). Mode selection now
+// lives in the left nav, so there is no "select" landing level. On desktop the
+// levels are visual no-ops (index + detail show side by side); the classes only
+// drive the mobile CSS and the floating back FAB (which lives outside #view, so it
+// keys off the body mirror). setLevel reflects pane visibility (show-index /
+// show-detail) and whether a Back target exists within this view (show-back).
 function setLevel(level) {
   browseLevel = level;
-  const idx = level === "index" || level === "detail";
   const det = level === "detail";
   for (const el of [rootEl, document.body]) {
     if (!el) continue;
-    el.classList.toggle("show-index", idx);
+    el.classList.toggle("show-index", !det);
     el.classList.toggle("show-detail", det);
+    el.classList.toggle("show-back", backAvailable());
   }
 }
 function enterDetail() { setLevel("detail"); }
-// Back goes up exactly one level. Albums has no index list, so its grid sits at the
-// detail level: drilling into an artist from it returns to the grid, then to select.
+// Is there somewhere to go back to *within the current view*? Albums has no index
+// list — its grid is the base — so Back only exists once drilled into an artist.
+function backAvailable() {
+  if (browseMode === "albums") return albumsDrilled;
+  return browseLevel === "detail";
+}
+// Back goes up exactly one level, staying inside the view (switching views is the
+// nav's job). Albums: a drilled-in artist returns to the grid; the grid is the base.
 export function goBack() {
   if (browseMode === "albums") {
     if (albumsDrilled) { albumsDrilled = false; reshowGrid(); }
-    else setLevel("select");
     return;
   }
-  setLevel(browseLevel === "detail" ? "index" : "select");
+  if (browseLevel === "detail") setLevel("index");
 }
 const BACK_BAR = `<div class="backbar"><button class="btn" data-back>‹ Back</button></div>`;
 function wireBack() {
@@ -60,29 +68,21 @@ function wireBack() {
   if (b) b.onclick = goBack;
 }
 
-export async function show(container) {
+// Each Browse subcategory is its own nav entry; app.js registers these view
+// objects. They all mount the same UI, differing only in the initial mode.
+export const artists     = { show: (c) => show(c, "artists") };
+export const genres      = { show: (c) => show(c, "genres") };
+export const albums      = { show: (c) => show(c, "albums") };
+export const collections = { show: (c) => show(c, "collections") };
+
+export async function show(container, mode = "artists") {
   container.innerHTML = `
-    <div id="browseSelect">
-      <button class="bigchoice" data-mode="artists"><span class="bcicon">♪</span><span>Artists</span></button>
-      <button class="bigchoice" data-mode="genres"><span class="bcicon">🎵</span><span>Genres</span></button>
-      <button class="bigchoice" data-mode="albums"><span class="bcicon">💿</span><span>Albums</span></button>
-    </div>
-    <nav id="tree">
-      <div class="browsetabs">
-        <button data-mode="artists">Artists</button>
-        <button data-mode="genres">Genres</button>
-        <button data-mode="albums">Albums</button>
-      </div>
-      <div id="indexList"></div>
-    </nav>
+    <nav id="tree"><div id="indexList"></div></nav>
     <section id="detail"><p class="muted">Select an artist or album.</p></section>`;
   rootEl = container;
   treeEl = container.querySelector("#tree");
   indexEl = container.querySelector("#indexList");
   detailEl = container.querySelector("#detail");
-  // Both the big landing buttons (mobile) and the compact tabs (desktop) switch mode.
-  container.querySelectorAll("[data-mode]").forEach(b =>
-    b.onclick = () => setBrowseMode(b.dataset.mode));
   if (!subscribed) {
     subscribed = true;
     // Re-render when the mode flips, or when a job starts/ends (edits get
@@ -94,42 +94,36 @@ export async function show(container) {
     });
     subscribePlayer(updatePlayingHighlight);
   }
-  // Start at the select level (mobile shows the mode options; desktop shows
-  // everything side by side), with the active mode pre-loaded. loadMode("albums")
-  // drills to its grid, so re-assert the select level afterward.
-  setLevel("select");
-  if (pendingReveal) {
+  browseMode = mode;
+  albumsDrilled = false;
+  // Set the base level synchronously (before any await) so mobile never flashes a
+  // blank frame while the list/grid loads. Albums has no index list — its grid is
+  // the base and lives in the detail pane; the others start on their index list.
+  setLevel(mode === "albums" ? "detail" : "index");
+  // A pending reveal (from search / the player) always targets the artist tree.
+  if (pendingReveal && mode === "artists") {
     const target = pendingReveal;
     pendingReveal = null;
-    browseMode = "artists";
     await loadMode("artists");
-    applyReveal(target);
+    applyReveal(target);              // drills to the album (detail) once loaded
+  } else if (mode === "albums") {
+    await loadMode("albums");
   } else {
-    await loadMode(browseMode);
-    setLevel("select");
+    const noun = mode === "genres" ? "a genre" : mode === "collections" ? "a collection" : "an artist";
+    detailEl.innerHTML = `<p class="muted">Select ${noun}.</p>`;
+    await loadMode(mode);
   }
 }
 
-// Load the active mode and reflect it on the tabs. Pure load — does not change the
-// drill-down level. Artists/Genres populate the left index list; Albums has no list
+// Load the active mode. Pure load — does not change the drill-down level.
+// Artists/Genres/Collections populate the left index list; Albums has no list
 // (the grid lives in the wide detail pane) so it renders the grid directly.
 function loadMode(mode) {
   browseMode = mode;
-  if (rootEl) rootEl.querySelectorAll("[data-mode]").forEach(b =>
-    b.classList.toggle("active", b.dataset.mode === mode));
   if (mode === "albums") { indexEl.innerHTML = ""; return showAlbums(); }
   if (mode === "genres") return loadGenres();
+  if (mode === "collections") return loadCollections();
   return loadTree();
-}
-
-// User picked a mode (tab or landing button): load it and drill in one level. Albums
-// jumps straight to its grid (detail); Artists/Genres land on their index list.
-function setBrowseMode(mode) {
-  albumsDrilled = false;
-  if (mode === "albums") { setLevel("detail"); loadMode(mode); return; }
-  detailEl.innerHTML = `<p class="muted">Select ${mode === "genres" ? "a genre" : "an artist"}.</p>`;
-  setLevel("index");
-  loadMode(mode);
 }
 
 // The artist tree backs selectArtist(); make sure it's loaded even when the user
@@ -251,6 +245,51 @@ function genreNodeEl(g) {
   return head;
 }
 
+// ── Collections (owner-curated album groups; browse like Genres) ──────────────
+
+async function loadCollections() {
+  setPlaceholder(indexEl, "Loading…");
+  try {
+    const data = await jget("/api/collections");
+    COLLECTIONS = data.collections || [];
+    indexEl.innerHTML = "";
+    const editable = isEdit() && !isBusy();
+    if (editable) indexEl.appendChild(newCollectionButton());
+    for (const c of COLLECTIONS) indexEl.appendChild(collectionNodeEl(c));
+    if (!COLLECTIONS.length && !editable) setPlaceholder(indexEl, "No collections.");
+  } catch (e) {
+    setPlaceholder(indexEl, e.message, true);
+  }
+}
+
+// Owner-only "create a collection" affordance at the top of the index (Edit mode).
+function newCollectionButton() {
+  const b = document.createElement("div");
+  b.className = "node newcollection";
+  b.innerHTML = `<span class="gname">＋ New collection</span>`;
+  b.onclick = () => edit.createCollection(loadCollections);
+  return b;
+}
+
+// A collection row: name + album-count badge. In Edit mode (owner) rename/delete glyphs.
+function collectionNodeEl(c) {
+  const head = document.createElement("div");
+  head.className = "node genre collection";
+  head.dataset.name = c.name;
+  head.innerHTML =
+    (isEdit() && !isBusy()
+      ? `<span class="nodeact" data-act="rename" title="Rename collection">✎</span>` +
+        `<span class="nodeact" data-act="del" title="Delete collection">🗑</span>` : "") +
+    `<span class="gname">${escapeHtml(c.name)}</span><span class="gcount">${c.count}</span>`;
+  head.onclick = (e) => {
+    const act = e.target.dataset && e.target.dataset.act;
+    if (act === "rename") { edit.renameCollection(c.name, loadCollections); return; }
+    if (act === "del") { edit.deleteCollection(c.name, loadCollections); return; }
+    showCollection(c.name, head);
+  };
+  return head;
+}
+
 // ── Tree nodes (flat artist list — click an artist to see all its albums) ─────
 
 function clearSel() {
@@ -279,6 +318,9 @@ function artistEl(artist) {
 async function fetchAlbumState(path) {
   try {
     const data = await jget("/api/album?path=" + encodeURIComponent(path));
+    // Opening an album is strong play intent — start the transcode cache now
+    // so playback begins on the bounded stream (no WAV interim).
+    prewarmStream(path);
     const first = data.tracks[0] || {};
     return {
       path,
@@ -369,6 +411,17 @@ async function showAlbums() {
   await showGrid("albums", "All albums", "/api/albums", "No albums.");
 }
 
+// Collection grid: the albums curated into *name* (browsed like a genre). In Edit
+// mode the grid gains an "Add albums" button and a per-card remove action.
+async function showCollection(name, headEl, resetSort = true) {
+  clearSel();
+  if (headEl) headEl.classList.add("sel");
+  gridName = name;
+  await showGrid("collection", `Collection · ${escapeHtml(name)}`,
+    "/api/collection?name=" + encodeURIComponent(name),
+    "No albums in this collection yet.", resetSort);
+}
+
 // Fetch *url* → {albums} and render the sortable grid into #detail. *resetSort*
 // is false on re-renders (mode/job toggles) so the user's sort choice survives.
 async function showGrid(kind, heading, url, emptyMsg, resetSort = true) {
@@ -398,12 +451,23 @@ async function showGrid(kind, heading, url, emptyMsg, resetSort = true) {
   wireBack();
   detailEl.querySelectorAll(".sortbtn").forEach(b =>
     b.onclick = () => { gridSort = b.dataset.sort; renderGrid(); });
+  // Owner add-albums control lives next to the sort bar for collections.
+  if (kind === "collection" && isEdit() && !isBusy()) {
+    const head = detailEl.querySelector(".genrehead");
+    const btn = document.createElement("button");
+    btn.className = "btn addalbums";
+    btn.textContent = "＋ Add albums";
+    btn.onclick = () => edit.addAlbumsToCollection(
+      gridName, gridAlbums.map(a => a.album_path), () => showCollection(gridName, null, false));
+    head.appendChild(btn);
+  }
   renderGrid();
 }
 
 // Re-show whichever grid is active (used by Back from a drilled-in artist page).
 function reshowGrid() {
   if (gridKind === "albums") showGrid("albums", "All albums", "/api/albums", gridEmptyMsg, false);
+  else if (gridKind === "collection") showCollection(gridName, null, false);
   else showGrid("genre", `Genre · ${escapeHtml(gridName)}`,
     "/api/genre?name=" + encodeURIComponent(gridName), gridEmptyMsg, false);
 }
@@ -432,14 +496,17 @@ function renderGrid() {
     setPlaceholder(grid, gridEmptyMsg);
     return;
   }
+  const canRemove = gridKind === "collection" && isEdit() && !isBusy();
   grid.innerHTML = sortedGridAlbums().map(a => {
     // Cache-bust so a changed cover refreshes here too (matches the album head).
     const cover = "/api/cover?path=" + encodeURIComponent(a.album_path) + "&t=" + Date.now();
     const label = (a.album || "Untitled") + (a.artist ? " by " + a.artist : "");
+    const rm = canRemove
+      ? `<button class="gcardrm" title="Remove from collection" data-rm="${escapeAttr(a.album_path)}">✕</button>` : "";
     return `<div class="gcard" role="button" tabindex="0" aria-label="${escapeAttr(label)}"
                  data-album="${escapeAttr(a.album_path)}"
                  data-artist="${escapeAttr(a.artist_path)}" title="${escapeAttr((a.album || "") + " — " + (a.artist || ""))}">
-        <img src="${cover}" loading="lazy" alt="" onerror="this.style.visibility='hidden'">
+        ${rm}<img src="${cover}" loading="lazy" alt="" onerror="this.style.visibility='hidden'">
         <div class="gcap"><b>${escapeHtml(a.album || "")}</b><span>${escapeHtml(a.artist || "")}</span></div>
       </div>`;
   }).join("");
@@ -455,6 +522,10 @@ function renderGrid() {
     };
     card.onclick = open;
     card.onkeydown = (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); open(); } };
+  });
+  grid.querySelectorAll(".gcardrm").forEach(btn => btn.onclick = (e) => {
+    e.stopPropagation();
+    edit.removeAlbumFromCollection(gridName, btn.dataset.rm, () => showCollection(gridName, null, false));
   });
 }
 
@@ -495,16 +566,17 @@ function trackTable(tracks, { tableClass = "", rowClass = "", extraHead = "" }, 
     <tr class="${rowClass}" data-path="${escapeAttr(t.path)}">${cells(t)}</tr>`).join("");
   return `
     <table${tableClass ? ` class="${tableClass}"` : ""}>
-      <thead><tr><th>#</th><th>Title</th><th>Artist</th><th class="tdur">Time</th><th>Rate</th>${extraHead}</tr></thead>
+      <thead><tr><th>#</th><th>Title</th><th>Artist</th><th class="tdur">Time</th><th class="tcodec">Codec</th><th>Rate</th>${extraHead}</tr></thead>
       <tbody>${rows}</tbody>
     </table>
     <div class="albumtotals">${albumMetaLine(tracks)}</div>`;
 }
 
-// Shared trailing cells (Time + Rate) — identical in both modes.
+// Shared trailing cells (Time + Codec + Rate) — identical in both modes.
 function trackTailCells(t) {
   return `
       <td class="tdur muted">${escapeHtml(t.length || "")}</td>
+      <td class="tcodec muted">${escapeHtml(t.codec || "")}</td>
       <td class="muted">${escapeHtml(t.bitrate ? t.bitrate + " kbps" : "")}</td>`;
 }
 
@@ -545,6 +617,7 @@ function renderAlbumEditInto(container, st) {
         <input class="hdr sub" data-op="album_genre" value="${escapeAttr(genre)}" placeholder="Genre" aria-label="Genre">
       </div>
       <div style="margin-top:12px;display:flex;gap:8px;flex-wrap:wrap">
+        <button class="btn" data-act="addcoll">Add to collection</button>
         <button class="btn danger" data-act="del">Delete album</button>
       </div>`) +
     trackTable(tracks, { rowClass: "editrow", extraHead: `<th class="trackact"></th>` }, t => `
@@ -598,7 +671,23 @@ function renderAlbumEditInto(container, st) {
     coverImg.classList.add("editcover");
     coverImg.title = "Click to change cover art";
     coverImg.onclick = () => findArt(st);
+    // With no art the <img> would hide itself (invisible → unclickable), leaving
+    // no way to add art. Swap in a clickable placeholder so missing-art albums
+    // can still open the art picker.
+    const toPlaceholder = () => {
+      const ph = document.createElement("div");
+      ph.className = "cover editcover placeholder";
+      ph.title = "Click to add cover art";
+      ph.innerHTML = `<span>No art<br><small>click to add</small></span>`;
+      ph.onclick = () => findArt(st);
+      coverImg.replaceWith(ph);
+    };
+    coverImg.onerror = toPlaceholder;
+    if (coverImg.complete && coverImg.naturalWidth === 0) toPlaceholder();
   }
+
+  container.querySelector('[data-act="addcoll"]').onclick = () =>
+    edit.addAlbumToCollection(st.path);
 
   container.querySelector('[data-act="del"]').onclick = () =>
     edit.deleteAlbum(st.path, st.album || st.path.split("/").pop(), afterAlbumDelete);
