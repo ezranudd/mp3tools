@@ -12,12 +12,12 @@ let CURRENT = null;   // selected artist: { kind: "artist", path }
 let TREE = [];        // artist nodes from /api/tree
 let GENRES = [];      // [{genre, count}] from /api/genres
 let COLLECTIONS = []; // [{name, count}] from /api/collections
-let rootEl;           // the #view container (holds #browseSelect + #tree + #detail)
+let rootEl;           // the #view container (holds #tree + #detail)
 let treeEl, indexEl, detailEl;
 let subscribed = false;
 let pendingReveal = null;   // { artist_path, album_path, track_path? } from search
 let browseMode = "artists"; // artists | genres | albums | collections — which the left pane shows
-let browseLevel = "select"; // select | index | detail (mobile drill-down level)
+let browseLevel = "index";  // index | detail (mobile drill-down level within a view)
 // Shared album grid (used by both the Genres mode and the Albums mode).
 let gridAlbums = [];        // albums in the current grid
 let gridKind = "";          // "genre" | "albums" — what the grid is showing
@@ -29,31 +29,38 @@ let albumsDrilled = false;  // drilled into an artist from the Albums grid (Back
 // Ask Browse to jump to an album/track once it's (re)mounted.
 export function requestReveal(target) { pendingReveal = target; }
 
-// Mobile drill-down: Browse has three levels — select (choose Artists/Genres/Albums),
-// index (the chosen list), detail (album list / grid). On desktop the levels
-// are visual no-ops (tabs + index + detail all show); the classes only drive the
-// mobile CSS and the floating back FAB (which lives outside #view, so it keys off
-// the body mirror). setLevel reflects the level as show-index / show-detail classes.
+// Mobile drill-down: each Browse view has two levels — index (the list:
+// artists/genres/collections) and detail (album list / grid). Mode selection now
+// lives in the left nav, so there is no "select" landing level. On desktop the
+// levels are visual no-ops (index + detail show side by side); the classes only
+// drive the mobile CSS and the floating back FAB (which lives outside #view, so it
+// keys off the body mirror). setLevel reflects pane visibility (show-index /
+// show-detail) and whether a Back target exists within this view (show-back).
 function setLevel(level) {
   browseLevel = level;
-  const idx = level === "index" || level === "detail";
   const det = level === "detail";
   for (const el of [rootEl, document.body]) {
     if (!el) continue;
-    el.classList.toggle("show-index", idx);
+    el.classList.toggle("show-index", !det);
     el.classList.toggle("show-detail", det);
+    el.classList.toggle("show-back", backAvailable());
   }
 }
 function enterDetail() { setLevel("detail"); }
-// Back goes up exactly one level. Albums has no index list, so its grid sits at the
-// detail level: drilling into an artist from it returns to the grid, then to select.
+// Is there somewhere to go back to *within the current view*? Albums has no index
+// list — its grid is the base — so Back only exists once drilled into an artist.
+function backAvailable() {
+  if (browseMode === "albums") return albumsDrilled;
+  return browseLevel === "detail";
+}
+// Back goes up exactly one level, staying inside the view (switching views is the
+// nav's job). Albums: a drilled-in artist returns to the grid; the grid is the base.
 export function goBack() {
   if (browseMode === "albums") {
     if (albumsDrilled) { albumsDrilled = false; reshowGrid(); }
-    else setLevel("select");
     return;
   }
-  setLevel(browseLevel === "detail" ? "index" : "select");
+  if (browseLevel === "detail") setLevel("index");
 }
 const BACK_BAR = `<div class="backbar"><button class="btn" data-back>‹ Back</button></div>`;
 function wireBack() {
@@ -61,31 +68,21 @@ function wireBack() {
   if (b) b.onclick = goBack;
 }
 
-export async function show(container) {
+// Each Browse subcategory is its own nav entry; app.js registers these view
+// objects. They all mount the same UI, differing only in the initial mode.
+export const artists     = { show: (c) => show(c, "artists") };
+export const genres      = { show: (c) => show(c, "genres") };
+export const albums      = { show: (c) => show(c, "albums") };
+export const collections = { show: (c) => show(c, "collections") };
+
+export async function show(container, mode = "artists") {
   container.innerHTML = `
-    <div id="browseSelect">
-      <button class="bigchoice" data-mode="artists"><span class="bcicon">♪</span><span>Artists</span></button>
-      <button class="bigchoice" data-mode="genres"><span class="bcicon">🎵</span><span>Genres</span></button>
-      <button class="bigchoice" data-mode="albums"><span class="bcicon">💿</span><span>Albums</span></button>
-      <button class="bigchoice" data-mode="collections"><span class="bcicon">★</span><span>Collections</span></button>
-    </div>
-    <nav id="tree">
-      <div class="browsetabs">
-        <button data-mode="artists">Artists</button>
-        <button data-mode="genres">Genres</button>
-        <button data-mode="albums">Albums</button>
-        <button data-mode="collections">Collections</button>
-      </div>
-      <div id="indexList"></div>
-    </nav>
+    <nav id="tree"><div id="indexList"></div></nav>
     <section id="detail"><p class="muted">Select an artist or album.</p></section>`;
   rootEl = container;
   treeEl = container.querySelector("#tree");
   indexEl = container.querySelector("#indexList");
   detailEl = container.querySelector("#detail");
-  // Both the big landing buttons (mobile) and the compact tabs (desktop) switch mode.
-  container.querySelectorAll("[data-mode]").forEach(b =>
-    b.onclick = () => setBrowseMode(b.dataset.mode));
   if (!subscribed) {
     subscribed = true;
     // Re-render when the mode flips, or when a job starts/ends (edits get
@@ -97,44 +94,36 @@ export async function show(container) {
     });
     subscribePlayer(updatePlayingHighlight);
   }
-  // Start at the select level (mobile shows the mode options; desktop shows
-  // everything side by side), with the active mode pre-loaded. loadMode("albums")
-  // drills to its grid, so re-assert the select level afterward.
-  setLevel("select");
-  if (pendingReveal) {
+  browseMode = mode;
+  albumsDrilled = false;
+  // Set the base level synchronously (before any await) so mobile never flashes a
+  // blank frame while the list/grid loads. Albums has no index list — its grid is
+  // the base and lives in the detail pane; the others start on their index list.
+  setLevel(mode === "albums" ? "detail" : "index");
+  // A pending reveal (from search / the player) always targets the artist tree.
+  if (pendingReveal && mode === "artists") {
     const target = pendingReveal;
     pendingReveal = null;
-    browseMode = "artists";
     await loadMode("artists");
-    applyReveal(target);
+    applyReveal(target);              // drills to the album (detail) once loaded
+  } else if (mode === "albums") {
+    await loadMode("albums");
   } else {
-    await loadMode(browseMode);
-    setLevel("select");
+    const noun = mode === "genres" ? "a genre" : mode === "collections" ? "a collection" : "an artist";
+    detailEl.innerHTML = `<p class="muted">Select ${noun}.</p>`;
+    await loadMode(mode);
   }
 }
 
-// Load the active mode and reflect it on the tabs. Pure load — does not change the
-// drill-down level. Artists/Genres populate the left index list; Albums has no list
+// Load the active mode. Pure load — does not change the drill-down level.
+// Artists/Genres/Collections populate the left index list; Albums has no list
 // (the grid lives in the wide detail pane) so it renders the grid directly.
 function loadMode(mode) {
   browseMode = mode;
-  if (rootEl) rootEl.querySelectorAll("[data-mode]").forEach(b =>
-    b.classList.toggle("active", b.dataset.mode === mode));
   if (mode === "albums") { indexEl.innerHTML = ""; return showAlbums(); }
   if (mode === "genres") return loadGenres();
   if (mode === "collections") return loadCollections();
   return loadTree();
-}
-
-// User picked a mode (tab or landing button): load it and drill in one level. Albums
-// jumps straight to its grid (detail); Artists/Genres land on their index list.
-function setBrowseMode(mode) {
-  albumsDrilled = false;
-  if (mode === "albums") { setLevel("detail"); loadMode(mode); return; }
-  const noun = mode === "genres" ? "a genre" : mode === "collections" ? "a collection" : "an artist";
-  detailEl.innerHTML = `<p class="muted">Select ${noun}.</p>`;
-  setLevel("index");
-  loadMode(mode);
 }
 
 // The artist tree backs selectArtist(); make sure it's loaded even when the user

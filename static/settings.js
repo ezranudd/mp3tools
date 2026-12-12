@@ -7,6 +7,7 @@ const BOOLS = [
   ["enforce_artist_equals_album_artist", "Enforce Artist = Album Artist"],
   ["replace_brackets_with_parentheses", "Replace [] with () in titles"],
   ["preserve_replay_gain", "Preserve replay gain tags"],
+  ["compute_replay_gain", "Compute ReplayGain (Standardize step 17 + every import)"],
   ["preserve_tcmp", "Preserve iTunes compilation flag"],
   ["preserve_disc_numbers", "Preserve disc numbers on merge"],
   ["preserve_gapless", "Preserve gapless tags (iTunSMPB/iTunPGAP)"],
@@ -123,7 +124,7 @@ function render() {
 
     <div class="card"><h4>Standardize / Import</h4>
       ${BOOLS.map(([k, l]) => checkbox(k, l, cfg[k])).join("")}
-      <div class="field"><label>Import encode profile (lossless → …)</label>
+      <div class="field"><label>Default import format / bitrate (lossless → lossy)</label>
         ${profileSelect(cfg.encoding_profiles || [], cfg.import_profile || "opus-128")}</div>
     </div>
 

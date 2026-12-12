@@ -38,10 +38,18 @@ def audio_files(folder, recursive: bool = False) -> list:
                   if p.is_file() and p.suffix.lower() in AUDIO_EXTENSIONS
                   and ".mp3tools" not in p.parts)
 
-# Typographic apostrophes → ASCII '  and curly quotes → ASCII "  (U+2018–U+201F).
+# Typographic apostrophes → ASCII '  and curly quotes → ASCII "  — the eight
+# quotation marks U+2018–U+201F plus the look-alikes that show up in downloaded /
+# looked-up tags in place of an apostrophe or quote (modifier-letter apostrophe,
+# a bare acute accent, primes, fullwidth forms). U+02BB (ʻokina) is a letter and
+# deliberately left alone.
 CHAR_REPLACEMENTS: dict[str, str] = {
-    "‘": "'", "’": "'", "‚": "'", "‛": "'",
-    "“": '"', "”": '"', "„": '"', "‟": '"',
+    "\u2018": "'", "\u2019": "'", "\u201a": "'", "\u201b": "'",   # ‘ ’ ‚ ‛
+    "\u201c": '"', "\u201d": '"', "\u201e": '"', "\u201f": '"',   # “ ” „ ‟
+    "\u02bc": "'",                                                # ʼ modifier letter apostrophe
+    "\u00b4": "'",                                                # ´ acute accent
+    "\u2032": "'", "\u2033": '"',                                 # ′ ″ primes
+    "\uff07": "'", "\uff02": '"',                                 # ＇ ＂ fullwidth
 }
 
 # Filesystem-unsafe character substitutions (files and folders).

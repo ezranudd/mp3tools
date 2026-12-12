@@ -114,10 +114,14 @@ function renderJobInto(container, job, showLog = true, collapsible = false) {
   const head = running ? jobLabel(job.kind) + "…"
              : job.state === "error" ? "Error"
              : job.cancelled ? "Cancelled" : "Finished";
-  const bar = !running ? ""
-    : job.percent != null
-      ? `<div class="jobbar det"><div style="width:${job.percent}%"></div></div>`
-      : `<div class="jobbar"><div></div></div>`;
+  // A bar is useful only when the worker reports a real percentage. In
+  // particular, hide it while waiting for user input instead of leaving stale
+  // progress visible or animating a synthetic indeterminate bar.
+  const hasProgress = job.state === "running" && Number.isFinite(job.percent);
+  const percent = hasProgress ? Math.max(0, Math.min(100, job.percent)) : 0;
+  const bar = hasProgress
+    ? `<div class="jobbar"><div style="width:${percent}%"></div></div>` : "";
+  const status = job.state === "waiting" ? "Waiting for input" : (job.progress || "");
   // We rewrite innerHTML on every poll, so a <details> would snap shut each tick —
   // carry the user's open/closed choice across re-renders.
   const wasOpen = !!container.querySelector("details.joblog[open]");
@@ -132,7 +136,7 @@ function renderJobInto(container, job, showLog = true, collapsible = false) {
       ${running ? `<button class="btn danger" data-cancel>Cancel</button>` : ``}
     </div>
     ${bar}
-    <div class="muted" style="margin:4px 0">${escapeHtml(job.progress || "")}</div>
+    ${status ? `<div class="muted" style="margin:4px 0">${escapeHtml(status)}</div>` : ``}
     ${job.state === "error" && job.error
       ? `<div class="err" style="margin:4px 0">${escapeHtml(job.error)}</div>` : ``}
     ${logBlock}`;
@@ -169,6 +173,22 @@ function previewModal(p) {
   return new Promise(resolve => {
     let done = false;
     const finish = v => { if (!done) { done = true; closeModal(); resolve(v); } };
+    const albumGroups = new Map();
+    for (const e of p.entries) {
+      const key = [(e.albumartist || e.artist), e.album, e.year]
+        .map(s => (s || "").trim().toLowerCase()).join("|");
+      if (!albumGroups.has(key)) albumGroups.set(key, { rows: [], sample: e });
+      albumGroups.get(key).rows.push(e);
+    }
+    const albumList = [...albumGroups.values()];
+    const albumChoices = albumList.map((group, idx) => {
+      group.idx = idx;
+      const e = group.sample;
+      const label = [e.album || "(untitled album)", e.albumartist || e.artist, e.year]
+        .filter(Boolean).join(" · ");
+      return `<label class="field" style="cursor:pointer">
+        <input type="checkbox" data-skip-album="${idx}"> Skip ${escapeHtml(label)}</label>`;
+    }).join("");
     const rows = p.entries.map(e => `
       <tr data-i="${e.i}">
         <td class="muted">${escapeHtml(e.name)}</td>
@@ -182,7 +202,10 @@ function previewModal(p) {
     openModal(`
       <h3>Import preview — ${p.entries.length} track${p.entries.length === 1 ? "" : "s"}
         ${p.has_lossless ? `<span class="pill">lossless present</span>` : ""}</h3>
-      <p class="muted">Edit any field before importing. Lossless bitrate is chosen via the next prompt.</p>
+      <p class="muted">Edit any field before importing. The saved default format/bitrate
+        is used for lossless tracks. Select unwanted albums below to skip them without
+        cancelling the import.</p>
+      <div class="card"><h4>Albums to skip</h4>${albumChoices || `<span class="muted">No albums</span>`}</div>
       <div style="max-height:55vh;overflow:auto">
       <table><thead><tr><th>File</th><th>#</th><th>Title</th><th>Artist</th><th>Album</th><th>Genre</th><th>Year</th></tr></thead>
       <tbody>${rows}</tbody></table></div>
@@ -191,11 +214,25 @@ function previewModal(p) {
         <button class="btn primary" data-ok>Import</button>
       </div>`,
       (box) => {
-        const collect = () => [...box.querySelectorAll("tr[data-i]")].map(tr => {
-          const row = { i: Number(tr.dataset.i) };
-          tr.querySelectorAll("input[data-f]").forEach(inp => row[inp.dataset.f] = inp.value);
-          return row;
-        });
+        const skipped = () => {
+          const indices = new Set();
+          box.querySelectorAll("[data-skip-album]:checked").forEach(inp => {
+            const group = albumList[Number(inp.dataset.skipAlbum)];
+            if (group) for (const row of group.rows) indices.add(row.i);
+          });
+          return indices;
+        };
+        const collect = () => {
+          const skipIndices = skipped();
+          return [...box.querySelectorAll("tr[data-i]")].map(tr => {
+            const row = { i: Number(tr.dataset.i) };
+            tr.querySelectorAll("input[data-f]").forEach(inp => row[inp.dataset.f] = inp.value);
+            row.skip = skipIndices.has(row.i);
+            const original = p.entries.find(e => e.i === row.i);
+            if (original && original.lossless) row.profile = p.default_profile || "opus-128";
+            return row;
+          });
+        };
         box.querySelector("[data-ok]").onclick = () => finish({ proceed: true, entries: collect() });
         box.querySelector("[data-cancel]").onclick = () => finish({ proceed: false });
       });

@@ -86,23 +86,59 @@ The left nav switches between views:
   Interactive steps (fill missing tags, confirm deletions) prompt right in the browser.
 - **Import** — copy tracks from a dragged-in folder (or a server-side path) into
   the library; review an editable preview (tags, cover art, [encode profile](#encoding-profiles)),
-  then import.
+  skip any unwanted albums, then import the rest.
 - **Import CD** — rip the disc in the server's optical drive to FLAC, look up
   metadata (MusicBrainz → gnudb → CD-Text), then review the same editable import
   preview before the tracks land in the library.
 - **Sync** — mirror selected artists/albums to a device: pick an auto-detected
   device, tick what to sync (tri-state per artist, expand for individual albums),
   preview the plan (files/bytes to copy & delete vs. free space), then run it.
-- **Settings** — edit every option (cover-art mode, preserve flags, art sources,
-  API keys) and save to `{root}/.mp3tools`.
+- **Settings** — edit every option (default import format/bitrate, cover-art mode,
+  preserve flags, art sources, API keys) and save to `{root}/.mp3tools`.
 
 Standardize, Import, Import CD and Sync run as background **jobs** with a live
 log; the browser polls each job and surfaces its prompts as dialogs. Only one
 operation runs at a time. Tag rules (ID3v2.3, `TPE2` album-artist, etc.) are
 enforced by the shared modules.
 
-Pass `--host`/`--port` to change the bind address, or `--desktop` (requires the
-`desktop` extra) to open in a native window instead of a browser tab.
+Pass `--host`/`--port` to change the bind address.
+
+### Desktop app (`--desktop`)
+
+```bash
+mp3tools --desktop            # reopens your last library (or asks for one)
+mp3tools ~/Music --desktop    # open this library and remember it
+```
+
+The same UI in a native window (requires the `desktop` extra). The library root is
+optional here: the app remembers it in `~/.config/mp3tools/desktop.json` and shows a
+picker on first run — click the library path in the header to switch to another one.
+Folder choosing is a real system dialog, and importing reads the chosen folder in
+place instead of uploading it.
+
+#### Menu / desktop launcher
+
+`packaging/mp3tools.desktop` is a standard desktop entry (no library argument — the
+app reopens the last one). To install it for your user, with the app's own icon:
+
+```bash
+# icon (scalable + raster sizes for the launcher)
+ICONS=~/.local/share/icons/hicolor
+install -Dm644 static/favicon.svg $ICONS/scalable/apps/mp3tools.svg
+for s in 48 64 128 256; do
+  convert -background none -density 384 static/favicon.svg -resize ${s}x${s} \
+          $ICONS/${s}x${s}/apps/mp3tools.png
+done
+
+# menu entry (absolute Exec path: a menu launcher may not have ~/.local/bin on PATH)
+APPS=~/.local/share/applications
+sed "s|^Exec=mp3tools|Exec=$(command -v mp3tools)|" packaging/mp3tools.desktop > $APPS/mp3tools.desktop
+update-desktop-database $APPS
+
+# optional: an icon on the desktop itself (must be executable, or XFCE/GNOME
+# will ask whether to trust it)
+install -m755 $APPS/mp3tools.desktop ~/Desktop/mp3tools.desktop
+```
 
 ### Sharing on the local network (read-only)
 

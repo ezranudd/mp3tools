@@ -133,6 +133,7 @@ def test_opus_album_browsable_searchable_playable(tmp_path):
     t = alb["tracks"][0]
     assert t["title"] == "Song One" and t["artist"] == "The Band"
     assert t["path"].endswith(".opus")
+    assert t["codec"] == "Opus"
 
     found = c.get("/api/search", params={"q": "song one"}).json()
     assert any(x["path"].endswith(".opus") for x in found["tracks"])
@@ -629,6 +630,7 @@ def test_import_preview_serializes_new_fields(tmp_path, tmp_path_factory):
     _make_mp3(src / "song.mp3", TIT2="T", TPE1="A", TPE2="A", TALB="Al", TYER="2020", TRCK="1")
     server.set_root(tmp_path)
     c = TestClient(server.app, client=("127.0.0.1", 12345))
+    c.post("/api/settings", json={"import_profile": "mp3-320"})
 
     seen = {}
 
@@ -644,11 +646,39 @@ def test_import_preview_serializes_new_fields(tmp_path, tmp_path_factory):
 
     jid = c.post("/api/jobs", json={"kind": "import", "source": str(src)}).json()["job_id"]
     assert _poll(c, jid, answer)["state"] == "done"
-    assert seen["default_profile"] == "opus-128"
+    assert seen["default_profile"] == "mp3-320"
     assert [p["id"] for p in seen["profiles"]] == [
         "opus-192", "opus-160", "opus-128", "mp3-v0", "mp3-320"]
     assert seen["row0"]["lossless"] is False
     assert "conflict" in seen["row0"]
+
+
+def test_import_preview_can_skip_one_album(tmp_path, tmp_path_factory):
+    src = tmp_path_factory.mktemp("multi_album_source")
+    _make_mp3(src / "keep" / "one.mp3", TIT2="One", TPE1="Band", TPE2="Band",
+              TALB="Keep", TYER="2020", TRCK="1")
+    _make_mp3(src / "drop" / "two.mp3", TIT2="Two", TPE1="Band", TPE2="Band",
+              TALB="Drop", TYER="2021", TRCK="1")
+    server.set_root(tmp_path)
+    c = TestClient(server.app, client=("127.0.0.1", 12345))
+
+    def answer(prompt):
+        if prompt["kind"] == "preview":
+            rows = prompt["entries"]
+            assert {row["album"] for row in rows} == {"Keep", "Drop"}
+            for row in rows:
+                row["skip"] = row["album"] == "Drop"
+            return {"proceed": True, "entries": rows}
+        if prompt["kind"] == "choice" and prompt["options"]:
+            return prompt["options"][0]["key"]
+        return ""
+
+    jid = c.post("/api/jobs", json={"kind": "import", "source": str(src)}).json()["job_id"]
+    job = _poll(c, jid, answer)
+    assert job["state"] == "done", job.get("error")
+    assert list((tmp_path / "Band" / "2020 - Keep").glob("*.mp3"))
+    assert not (tmp_path / "Band" / "2021 - Drop").exists()
+    assert any("Skipped : 1" in line for line in job["log"])
 
 
 def test_import_conflict_skip_and_add(tmp_path, tmp_path_factory):

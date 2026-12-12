@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Version=1.5
+Name=mp3tools
+GenericName=Music Library Manager
+Comment=Browse, tag, standardize, rip and sync your music library
+# No library argument: the app reopens the last one, or asks for it.
+Exec=mp3tools --desktop
+Icon=mp3tools
+Terminal=false
+Categories=AudioVideo;Audio;Music;
+Keywords=music;library;mp3;opus;flac;tags;id3;rip;cd;sync;
+StartupNotify=true
+# Matches the window's WM_CLASS, so the taskbar groups it under this entry.
+StartupWMClass=mp3tools

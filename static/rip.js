@@ -13,8 +13,10 @@ export async function show(el) {
   setPreviewRenderer(renderImportPreview);
   el.innerHTML = `<div class="page">
     <h2>Import from CD</h2>
-    <p class="muted">Rip the disc in this machine's optical drive to FLAC, then review and
-      edit every track graphically before it's imported. Requires <code>cdparanoia</code>
+    <p class="muted">Reads the disc and looks up its metadata, then lets you review and edit
+      every track graphically <strong>before</strong> the long rip begins — so you can fix tags
+      or bail without waiting. Once you confirm, the disc is ripped to FLAC (with real
+      per-track progress) and imported automatically. Requires <code>cdparanoia</code>
       and <code>ffmpeg</code> installed on the server.</p>
 
     <div class="field" style="margin-top:8px">
@@ -24,7 +26,7 @@ export async function show(el) {
     </div>
 
     <div class="row" style="justify-content:flex-start;margin-top:12px">
-      <button class="btn primary" id="ripBtn" disabled>Rip &amp; import</button>
+      <button class="btn primary" id="ripBtn" disabled>Read disc &amp; review</button>
     </div>
 
     <div id="importPreview"></div>
@@ -61,6 +63,7 @@ export async function show(el) {
 
   // Block ripping while any job is active or no drive is selected.
   disableWhileBusy(ripBtn, () => !sel.value);
-  // Just the progress bar + a tracks/percent/ETA line — no raw rip log.
+  // Show determinate progress only when the ripper has a real track/sector value;
+  // metadata lookup and review use status text without a fake moving bar.
   mountJobPane(el.querySelector("#jobArea"), { kind: "rip", log: false });
 }

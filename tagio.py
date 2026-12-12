@@ -32,7 +32,7 @@ from pathlib import Path
 
 from mutagen.id3 import (
     ID3, ID3NoHeaderError,
-    APIC, TPE1, TPE2, TIT2, TALB, TYER, TCON, TRCK, TPOS,
+    APIC, TPE1, TPE2, TIT2, TALB, TYER, TCON, TRCK, TPOS, TXXX,
 )
 from mutagen.mp3 import MP3
 
@@ -125,6 +125,45 @@ def mp3_read_framekey(path: Path) -> dict | None:
         return None
 
 
+# ── ReplayGain values (shared by both backends) ───────────────────────────────
+# One neutral model: {track_gain, track_peak, album_gain, album_peak} as floats
+# (gains in dB against the ReplayGain 2.0 -18 LUFS reference, peaks linear where
+# 1.0 = full scale), any of which may be None. replaygain.py computes them; the
+# backends below only translate to/from each format's on-disk convention.
+
+RG_KEYS = ("track_gain", "track_peak", "album_gain", "album_peak")
+# Opus R128_* gains are relative to -23 LUFS (RFC 7845), ReplayGain's to -18.
+R128_OFFSET_DB = 5.0
+
+
+def _parse_rg_float(text) -> float | None:
+    """'-6.54 dB' / '+1.2 dB' / '0.988' → float; junk → None."""
+    if text is None:
+        return None
+    t = str(text).strip()
+    if t[-2:].lower() == "db":
+        t = t[:-2].strip()
+    try:
+        v = float(t)
+    except ValueError:
+        return None
+    return v if v == v and abs(v) != float("inf") else None
+
+
+def _fmt_gain(v: float) -> str:
+    return f"{v:.2f} dB"
+
+
+def _fmt_peak(v: float) -> str:
+    return f"{v:.6f}"
+
+
+def _q78(gain_db: float) -> str:
+    """An R128_*_GAIN value: dB relative to -23 LUFS as a Q7.8 integer string."""
+    q = round((gain_db - R128_OFFSET_DB) * 256)
+    return str(max(-32768, min(32767, q)))
+
+
 # ── The interface ─────────────────────────────────────────────────────────────
 
 def _empty_canonical() -> dict:
@@ -159,6 +198,15 @@ class AudioTags(ABC):
 
     @abstractmethod
     def diagnostics(self) -> dict: ...
+
+    @abstractmethod
+    def read_replaygain(self) -> dict:
+        """The file's ReplayGain values in the neutral RG_KEYS model."""
+
+    @abstractmethod
+    def write_replaygain(self, values: dict) -> None:
+        """Replace every ReplayGain tag with *values* (RG_KEYS; a None value
+        drops that tag) and save."""
 
 
 # ── MP3 / ID3 backend ─────────────────────────────────────────────────────────
@@ -249,6 +297,30 @@ class Mp3Tags(AudioTags):
             "tyer":               self._g("TYER"),
             "tdrc":               self._g("TDRC"),
         }
+
+    # ── ReplayGain (TXXX:REPLAYGAIN_*; description matched case-insensitively) ──
+    def read_replaygain(self) -> dict:
+        raw = {}
+        for key, frame in self._tags.items():
+            if key.startswith("TXXX:") and getattr(frame, "text", None):
+                desc = key[5:].lower()
+                if desc.startswith("replaygain_"):
+                    raw[desc[len("replaygain_"):]] = str(frame.text[0])
+        return {k: _parse_rg_float(raw.get(k)) for k in RG_KEYS}
+
+    def write_replaygain(self, values: dict) -> None:
+        # Drop every case variant first, so exactly one frame per value survives.
+        # No RVA2: it is an ID3v2.4 frame and this library is v2.3-only.
+        for key in [k for k in self._tags.keys()
+                    if k.startswith("TXXX:") and k[5:].lower().startswith("replaygain_")]:
+            del self._tags[key]
+        for k in RG_KEYS:
+            v = values.get(k)
+            if v is None:
+                continue
+            text = _fmt_gain(v) if k.endswith("gain") else _fmt_peak(v)
+            self._tags.add(TXXX(encoding=1, desc="REPLAYGAIN_" + k.upper(), text=text))
+        self._tags.save(self.path, v2_version=3, v1=0)
 
 
 # ── Opus / Vorbis backend ─────────────────────────────────────────────────────
@@ -378,6 +450,37 @@ class OpusTags(AudioTags):
 
     def diagnostics(self) -> dict:
         return {}
+
+    # ── ReplayGain ──
+    # Written twice: REPLAYGAIN_* (-18 LUFS reference, what Rockbox and most
+    # players read from Vorbis comments) and the spec's R128_TRACK_GAIN /
+    # R128_ALBUM_GAIN (RFC 7845: Q7.8 dB relative to -23 LUFS, no peak tags).
+    # Both describe the same gain, so a player honoring either sounds identical.
+    # The Opus header's output gain is never touched — every decoder applies it
+    # unconditionally, which would make the adjustment impossible to switch off.
+    def read_replaygain(self) -> dict:
+        out = {k: _parse_rg_float(self._first("REPLAYGAIN_" + k.upper())) for k in RG_KEYS}
+        for scope in ("track", "album"):
+            if out[f"{scope}_gain"] is None:
+                q = _parse_rg_float(self._first(f"R128_{scope.upper()}_GAIN"))
+                if q is not None:
+                    out[f"{scope}_gain"] = q / 256 + R128_OFFSET_DB
+        return out
+
+    def write_replaygain(self, values: dict) -> None:
+        for key in [k for k in self._audio.keys()
+                    if k.upper().startswith(("REPLAYGAIN_", "R128_"))]:
+            del self._audio[key]
+        for k in RG_KEYS:
+            v = values.get(k)
+            if v is None:
+                continue
+            if k.endswith("gain"):
+                self._audio["REPLAYGAIN_" + k.upper()] = [_fmt_gain(v)]
+                self._audio[f"R128_{k.split('_')[0].upper()}_GAIN"] = [_q78(v)]
+            else:
+                self._audio["REPLAYGAIN_" + k.upper()] = [_fmt_peak(v)]
+        self._audio.save()
 
 
 # ── Dispatch registry ─────────────────────────────────────────────────────────

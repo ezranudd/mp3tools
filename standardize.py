@@ -22,6 +22,7 @@ Steps
   13. Remove non-MP3 files; keep exactly one cover image named cover.*
   14. Embed folder cover art into tracks when configured
   15. Fetch missing album art online when enabled, or when explicitly selected
+  17. Compute ReplayGain (track + album) when enabled, or when explicitly selected
 
 Usage
   python standardize.py ~/Music                 # full library
@@ -55,6 +56,7 @@ from mutagen.id3 import (
     TPE2, APIC, TCMP, TPOS,
 )
 
+import replaygain
 import tagio
 # ID3 leaf helpers live in tagio (one home); re-export the historical names so
 # standardize's public contract (tested) is unchanged.
@@ -1931,6 +1933,17 @@ def step_fetch_missing_art(root: Path, dry_run: bool,
     return stats
 
 
+# ── Step 17: Compute ReplayGain ───────────────────────────────────────────────
+
+def step_replay_gain(root: Path, dry_run: bool, *, force: bool = False,
+                     cancelled=None) -> dict:
+    """Measure + tag every album that lacks ReplayGain (or whose album values
+    disagree). Last on purpose: merging/deduplicating changes album membership,
+    which would invalidate album gain computed earlier."""
+    _header(17, "Compute ReplayGain")
+    return replaygain.scan_library(root, dry_run, force=force, cancelled=cancelled)
+
+
 # ── Main ──────────────────────────────────────────────────────────────────────
 
 STEPS = [
@@ -1990,6 +2003,11 @@ Examples:
         metavar="PX",
         help="Max embed pixel width (0 = no resize; default: read from library settings)",
     )
+    parser.add_argument(
+        "--force-replaygain",
+        action="store_true",
+        help="Step 17: re-measure every album, not only those missing ReplayGain",
+    )
     args = parser.parse_args()
 
     root = args.directory.resolve()
@@ -2005,7 +2023,9 @@ Examples:
     fetch_art_online        = sett.get("fetch_art_online", False)
     enforce_track_artist    = sett.get("enforce_artist_equals_album_artist", False)
     replace_title_brackets  = sett.get("replace_brackets_with_parentheses", False)
-    preserve_replay_gain    = sett.get("preserve_replay_gain", False)
+    compute_replay_gain     = sett.get("compute_replay_gain", False)
+    # Computing ReplayGain is pointless if step 4 then strips it.
+    preserve_replay_gain    = sett.get("preserve_replay_gain", False) or compute_replay_gain
     preserve_tcmp           = sett.get("preserve_tcmp", False)
     preserve_disc_numbers   = sett.get("preserve_disc_numbers", False)
     preserve_gapless        = sett.get("preserve_gapless", False)
@@ -2083,6 +2103,10 @@ Examples:
                 max_size=cover_art_size,
                 quality=cover_art_quality,
             )
+
+    if ((not step_filter and compute_replay_gain)
+            or (step_filter and 17 in step_filter)):
+        step_replay_gain(root, args.dry_run, force=args.force_replaygain)
 
     print("\n" + "=" * 60)
     if args.dry_run:

@@ -21,6 +21,7 @@ Checks performed:
   9.  Album artist (parent) folder name matches Album Artist tag
  10.  No CD subfolders (CD1, CD2, …) — flag for merge_cds
  11.  No other subfolders containing music
+ 12.  ReplayGain present and consistent per album (only when compute_replay_gain is on)
 """
 
 import argparse
@@ -75,6 +76,7 @@ CATEGORY_LABELS: dict[str, str] = {
     "CD_MERGE":      "CD subfolders need merging",
     "NESTED_MUSIC":  "Unexpected nested music",
     "MIXED_FORMAT":  "Album mixes audio formats (info)",
+    "REPLAY_GAIN":   "ReplayGain missing or stale",
 }
 
 # ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -327,6 +329,7 @@ def scan(root: Path) -> list[tuple[Path, list[Issue], list[tuple]]]:
     sett = settings_mod.load(root)
     cover_art_mode = sett.get("cover_art", "folder")
     flag_mixed = sett.get("flag_mixed_format_albums", False)
+    check_rg = sett.get("compute_replay_gain", False)
 
     # Discover all folders that directly contain at least one audio file
     leaf_folders: set[Path] = {p.parent for p in audio_files(root, recursive=True)}
@@ -391,6 +394,13 @@ def scan(root: Path) -> list[tuple[Path, list[Issue], list[tuple]]]:
             exts = ", ".join(sorted({p.suffix.lower() for p in mp3s}))
             album_issues.append(Issue("MIXED_FORMAT",
                 f"Album mixes audio formats ({exts})"))
+
+        # ── ReplayGain (only when the library opts in to computing it) ────────
+        if check_rg and mp3s:
+            import replaygain
+            msg = replaygain.album_issue(mp3s)
+            if msg:
+                album_issues.append(Issue("REPLAY_GAIN", msg))
 
         # ── Cover + extra files ───────────────────────────────────────────────
         album_issues += audit_cover_and_extras(

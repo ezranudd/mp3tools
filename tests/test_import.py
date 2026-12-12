@@ -104,6 +104,39 @@ def test_fill_track_tags():
     assert td["TIT2"] == "justastem"
 
 
+@pytest.mark.ffmpeg
+def test_import_can_skip_one_album_without_aborting(tmp_path):
+    """The graphical preview's album skip flag drops only that album's tracks."""
+    from conftest import make_mp3
+    from import_tracks import import_tracks
+    from webjobs import _apply_entry_edits
+
+    source = tmp_path / "source"
+    make_mp3(source / "keep" / "one.mp3", TIT2="One", TPE1="Band", TPE2="Band",
+             TALB="Keep", TYER="2020", TRCK="1")
+    make_mp3(source / "drop" / "two.mp3", TIT2="Two", TPE1="Band", TPE2="Band",
+             TALB="Drop", TYER="2021", TRCK="1")
+    library = tmp_path / "library"
+
+    def preview(entries, _has_lossless):
+        edited = [{"i": i, "skip": td.get("TALB") == "Drop"}
+                  for i, (_path, td) in enumerate(entries)]
+        _apply_entry_edits(entries, edited)
+        return True
+
+    import_tracks(source, library, dry_run=False, preview_fn=preview)
+
+    assert list((library / "Band" / "2020 - Keep").glob("*.mp3"))
+    assert not (library / "Band" / "2021 - Drop").exists()
+
+
+def test_codec_label_preserves_brand_casing():
+    from server import _codec_label
+
+    assert _codec_label(Path("song.opus")) == "Opus"
+    assert _codec_label(Path("song.mp3")) == "MP3"
+
+
 # ── _find_cover / _prepare_cover_data ────────────────────────────────────────
 
 def test_find_cover_prefers_cover_stem(tmp_path):
@@ -209,3 +242,67 @@ def test_import_strips_when_preserve_off(tmp_path):
     })
     assert not any(k.startswith("TXXX") for k in keys)
     assert "TPOS" not in keys and "TCMP" not in keys
+
+
+def test_rip_preview_entries_are_normalized():
+    """Disc metadata (MusicBrainz) carries typographic apostrophes; the pre-rip
+    review must already show the ASCII form the import will write."""
+    import webjobs
+    meta = {"artist": "Elvis Presley", "album": "Elvis’ Jams", "year": "1970",
+            "tracks": ["It’s My Way / This Time / I Can’t Stop Loving You (studio jam)"]}
+    (_, td), (_, td2) = webjobs._rip_preview_entries(meta, 2)
+    assert td["TIT2"] == "It's My Way / This Time / I Can't Stop Loving You (studio jam)"
+    assert td["TALB"] == td2["TALB"] == "Elvis' Jams"
+    assert td2["TIT2"] == ""
+
+
+# ── Opus sources: copied verbatim, never re-encoded ──────────────────────────
+
+def _packet_md5(path) -> str:
+    """MD5 of the audio *packets* (stream copy, no decode) — equal iff the
+    encoded audio is bit-identical, regardless of the comment header."""
+    import subprocess
+    out = subprocess.run(
+        ["ffmpeg", "-nostdin", "-v", "error", "-i", str(path),
+         "-map", "0:a", "-c:a", "copy", "-f", "md5", "-"],
+        capture_output=True, text=True, check=True)
+    return out.stdout.strip()
+
+
+@pytest.mark.ffmpeg
+@pytest.mark.opus
+@pytest.mark.parametrize("preserve", [False, True])
+def test_import_copies_opus_without_reencoding(tmp_path, preserve):
+    from mutagen.oggopus import OggOpus
+    from conftest import make_opus
+    from import_tracks import import_tracks
+
+    src = tmp_path / "src" / "2021 - Rec" / "song.opus"
+    make_opus(src, title="Song", artist="Band", albumartist="Band",
+              album="Rec", date="2021", tracknumber="3", discnumber="1",
+              replaygain_track_gain="-3.20 dB", comment="ripper junk",
+              encoder="some tool")
+    before = src.read_bytes()
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    import_tracks(src.parent, lib, dry_run=False, settings={
+        "preserve_replay_gain": preserve, "preserve_disc_numbers": preserve})
+
+    assert src.read_bytes() == before, "source must never be modified"
+    out = list(lib.rglob("*.opus"))
+    assert len(out) == 1 and not list(lib.rglob("*.mp3"))
+    dst = out[0]
+    assert dst.relative_to(lib).as_posix() == "Band/2021 - Rec/01. Band - Song.opus"
+    assert _packet_md5(dst) == _packet_md5(src), "audio must not be re-encoded"
+
+    tags = OggOpus(str(dst))
+    assert tags["TITLE"] == ["Song"] and tags["TRACKNUMBER"] == ["01"]
+    assert tags["TRACKTOTAL"] == ["1"]
+    assert "COMMENT" not in tags and "ENCODER" not in tags, "junk must go"
+    assert ("REPLAYGAIN_TRACK_GAIN" in tags) is preserve
+    assert ("DISCNUMBER" in tags) is preserve
+
+
+def test_opus_is_an_import_extension():
+    from import_tracks import IMPORT_AUDIO_EXTENSIONS
+    assert ".opus" in IMPORT_AUDIO_EXTENSIONS

@@ -72,6 +72,8 @@ DEFAULTS: dict = {
     "replace_brackets_with_parentheses":  False,
     "fetch_art_online":     False,     # run step 15 during standardize
     "preserve_replay_gain": True,     # keep TXXX:REPLAYGAIN_* during step 4 (Rockbox/Hiby honor it)
+    "compute_replay_gain":  False,    # measure + write ReplayGain (standardize step 17, import);
+    #                                    implies preserve_replay_gain; audit flags missing tags
     "preserve_tcmp":        False,    # keep/set TCMP=1 (iTunes compilation) during step 4
     "preserve_disc_numbers": False,   # write TPOS on merge; keep per-disc TRCK in steps 4/7/8
     "preserve_gapless":     True,     # keep iTunSMPB/iTunPGAP gapless tags during step 4 (unregeneratable)
@@ -168,6 +170,8 @@ def load(library_root: Path) -> dict:
                 settings["fetch_art_online"] = data["fetch_art_online"]
             if isinstance(data.get("preserve_replay_gain"), bool):
                 settings["preserve_replay_gain"] = data["preserve_replay_gain"]
+            if isinstance(data.get("compute_replay_gain"), bool):
+                settings["compute_replay_gain"] = data["compute_replay_gain"]
             if isinstance(data.get("preserve_tcmp"), bool):
                 settings["preserve_tcmp"] = data["preserve_tcmp"]
             if isinstance(data.get("preserve_disc_numbers"), bool):

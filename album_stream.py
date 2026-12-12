@@ -149,6 +149,7 @@ def manifest(album_dir: Path) -> dict:
     """Per-track offsets for the client shim (seconds), same order as the stream."""
     lay = layout(album_dir)
     rate = lay["sample_rate"] or 44100
+    import replaygain
     tracks = [{
         "path": t["path"],
         "title": t["title"],
@@ -156,6 +157,7 @@ def manifest(album_dir: Path) -> dict:
         "track": t["track"],
         "start_sec": t["start_sample"] / rate,
         "dur_sec": t["n_samples"] / rate,
+        "rg": replaygain.read(t["path"]),
     } for t in lay["tracks"]]
     return {
         "sample_rate": rate,

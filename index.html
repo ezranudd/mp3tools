@@ -84,9 +84,14 @@
      The search toggle, back button and full-screen search overlay don't exist on
      the desktop layout (which has an inline header search + in-flow back bar). */
   .searchToggle { display:none; font-size:18px; }
-  /* Per-device playback prefs gear — mobile-only (the gapless option only applies
-     to the phone <audio> backend); hidden on desktop, shown in the mobile header. */
-  .prefsToggle { display:none; font-size:18px; }
+  /* Per-device playback prefs gear. On desktop a small boxed icon (only the
+     ReplayGain choice applies there); the phone @media block restyles it as a
+     bare glyph, where it also carries the gapless-stream options. */
+  .prefsToggle { display:inline-flex; align-items:center; justify-content:center;
+                 background:transparent; border:1px solid var(--line); border-radius:6px;
+                 color:var(--fg); cursor:pointer; padding:4px 7px; line-height:1; }
+  .prefsToggle:hover { border-color:var(--accent); }
+  .prefsToggle svg { width:16px; height:16px; display:block; fill:currentColor; }
   /* Bare, themed glyph button (no native white chrome) — used for the back control. */
   .fab { display:none; background:transparent; border:0; color:var(--fg);
          cursor:pointer; padding:0; font:inherit; line-height:1; }
@@ -110,8 +115,11 @@
   .searchthumb.glyph { display:flex; align-items:center; justify-content:center;
                        color:var(--muted); overflow:hidden; }
   .searchthumb.glyph svg { width:100%; height:100%; fill:currentColor; }
-  .searchrow > span:first-of-type { flex:1; overflow:hidden; text-overflow:ellipsis;
-                                    white-space:nowrap; }
+  /* The title span (no class). Must exclude the glyph thumb — an artist row's
+     first span IS its .searchthumb.glyph icon, which would otherwise take flex:1
+     and stretch, so artist icons wouldn't stay square like album covers. */
+  .searchrow > span:not(.searchthumb):not(.muted) { flex:1; overflow:hidden;
+                                    text-overflow:ellipsis; white-space:nowrap; }
   .searchrow > span.muted { flex:0 1 auto; max-width:45%; overflow:hidden;
                             text-overflow:ellipsis; white-space:nowrap; }
   .searchempty { padding:8px 12px; }
@@ -122,17 +130,13 @@
                   font-size:13px; background:var(--panel); border:1px solid var(--line);
                   border-radius:14px; padding:4px 6px 4px 12px; }
   .jobIndicator.show { display:flex; }
-  .jobIndicator .dot { width:9px; height:9px; border-radius:50%; background:var(--warn);
-                       animation:pulse 1.1s ease-in-out infinite; }
+  .jobIndicator .dot { width:9px; height:9px; border-radius:50%; background:var(--warn); }
   .jobIndicator .iconbtn { padding:2px 8px; }
-  @keyframes pulse { 0%,100% { opacity:1; } 50% { opacity:.25; } }
-  /* Indeterminate progress bar (job panes) */
+  /* Determinate progress bar (job panes). It is only mounted when the worker
+     reports a real percentage; there is no synthetic/indeterminate animation. */
   .jobbar { height:4px; border-radius:2px; background:var(--line); overflow:hidden; margin:2px 0 4px; }
-  .jobbar > div { width:30%; height:100%; background:var(--accent); border-radius:2px;
-                  animation:slide 1.2s ease-in-out infinite; }
-  @keyframes slide { 0% { margin-left:-30%; } 100% { margin-left:100%; } }
-  /* Determinate variant: width set inline, no animation. */
-  .jobbar.det > div { width:0; margin-left:0; animation:none; transition:width .3s ease; }
+  .jobbar > div { width:0; height:100%; background:var(--accent); border-radius:2px;
+                  transition:width .3s ease; }
   /* Read-only notice (e.g. editing paused during an operation) */
   .notice { background:var(--panel); border:1px solid var(--warn); color:var(--warn);
             border-radius:6px; padding:6px 10px; margin-bottom:12px; font-size:13px; }
@@ -212,7 +216,8 @@
                 padding:16px; width:min(720px,92vw); max-height:88vh; overflow:auto; }
   .modal .box h3 { margin:0 0 12px; }
   .modal .row { display:flex; gap:8px; justify-content:flex-end; margin-top:14px; }
-  /* Full-screen remote-access login / pending gate (only shown in --remote mode). */
+  /* Full-screen gate: remote-access login / pending (--remote), and the desktop
+     shell's library picker (--desktop with no library open). */
   #authgate { position:fixed; inset:0; background:var(--bg); display:none;
               align-items:center; justify-content:center; z-index:60; padding:20px; }
   #authgate .authbox { width:min(380px,94vw); }
@@ -221,11 +226,21 @@
   #authgate .spinner { text-align:center; font-size:24px; color:var(--muted);
                        animation:authpulse 1.2s ease-in-out infinite; }
   @keyframes authpulse { 0%,100%{opacity:.3} 50%{opacity:1} }
+  /* Library picker (desktop shell): the recent-library list + the header path,
+     which doubles as "open another library". */
+  #authgate .recentlibs { display:flex; flex-direction:column; gap:6px; }
+  #authgate .recentlib { width:100%; text-align:left; overflow:hidden;
+                         text-overflow:ellipsis; white-space:nowrap; }
+  header .root.switch { cursor:pointer; }
+  header .root.switch:hover { color:var(--fg); text-decoration:underline; }
 
   /* tree + detail (browse) */
   #tree { width:340px; flex:0 0 auto; overflow-y:auto; overflow-x:hidden;
           border-right:1px solid var(--line); padding:8px 0; }
   #detail { flex:1; overflow:auto; padding:16px 20px; }
+  /* Albums has no index list (its grid fills the detail pane), so hide the empty
+     left column and let the grid take the full width. */
+  #view.albums #tree { display:none; }
   /* Long names truncate with an ellipsis rather than widening the pane (no h-scroll). */
   .node { padding:3px 10px; cursor:pointer; white-space:nowrap; user-select:none;
           overflow:hidden; text-overflow:ellipsis; }
@@ -235,14 +250,6 @@
   .node.artist.sel .nodeact { color:var(--on-accent); }
   .nodeact { float:right; color:var(--muted); padding:0 6px; }
   .nodeact:hover { color:var(--accent); }
-  /* Browse mode switch. Desktop: compact tabs atop the index pane (the landing
-     screen is hidden). Mobile: the landing screen is the first level instead. */
-  #browseSelect { display:none; }
-  .browsetabs { display:flex; gap:6px; padding:2px 10px 8px; position:sticky; top:0;
-                background:var(--bg); z-index:1; }
-  .browsetabs button { flex:1; padding:6px 8px; font-size:13px; }
-  .browsetabs button.active { background:var(--accent); color:var(--on-accent);
-                              border-color:var(--accent); }
   .node.genre { font-weight:600; }
   .node.genre.sel { background:var(--accent); color:var(--on-accent); border-radius:3px; }
   .node.genre.sel .nodeact, .node.genre.sel .gcount { color:var(--on-accent); }
@@ -402,6 +409,8 @@
                    padding:14px 16px; }
   .importpreview h3 { margin:0 0 4px; }
   .importpreview .albumsection { margin-top:20px; }
+  .importpreview .albumsection.skipped { opacity:.62; }
+  .importpreview .albumsection.skipped [data-skip-album] { opacity:1; }
   /* Buttons stay pinned at the bottom while scrolling — just the buttons, no
      full-width bar behind them (they keep their own .btn backgrounds). */
   .previewactions { position:sticky; bottom:8px; display:flex; gap:8px;
@@ -478,10 +487,10 @@
     .fab.backFab svg { width:21px; height:21px; }   /* chevron reads heavier; trim slightly */
     .searchToggle { margin-left:auto; }
     .fab.backFab { line-height:1; padding:0; }
-    /* Back FAB shows once we've drilled past the landing screen (index or detail). */
-    body.show-index .fab.backFab,
-    body.show-detail .fab.backFab { display:inline-flex; align-items:center;
-                                    justify-content:center; }
+    /* Back FAB shows only when there's somewhere to go back to within the view
+       (tree.js sets show-back when drilled into an album/artist page). */
+    body.show-back .fab.backFab { display:inline-flex; align-items:center;
+                                  justify-content:center; }
 
     /* Full-screen search overlay (app.js moves #search inside it). Large, centered,
        readable; only the small toggle icon shows when search is closed. */
@@ -513,29 +522,11 @@
     nav.sidebar button.active { border-left-color:transparent;
                                 border-bottom-color:var(--accent); }
 
-    /* Browse three-level drill-down: select (landing) → index → detail.
-       Show exactly one pane per level. The compact desktop tabs are hidden — the
-       landing screen is the mode switch on mobile. */
-    .browsetabs { display:none; }
-    /* Square landing tiles, two per row in portrait. width:100% constrains the grid
-       to the viewport (it's a flex child of #view, which otherwise sizes to content
-       and lets the 1fr columns blow out, causing sideways scroll). max-width:100vw
-       is a hard clamp: iOS Safari caches a flex child's width:100% across an
-       orientation change (leaving it at the landscape width in portrait), but the
-       vw unit re-resolves on rotation, so it snaps back and prevents the overflow. */
-    #view.browse #browseSelect { display:grid; grid-template-columns:1fr 1fr; gap:14px;
-                                 width:100%; max-width:100vw; min-width:0;
-                                 padding:24px 16px; align-content:start; }
+    /* Browse two-level master-detail: index (the list) → detail (album/grid).
+       Mode selection lives in the nav top-bar, so there's no landing level. Show
+       exactly one pane per level. Default-hide both, then re-show one per level. */
     #view.browse #tree, #view.browse #detail { display:none; }
-    .bigchoice { display:flex; flex-direction:column; align-items:center;
-                 justify-content:center; gap:8px; aspect-ratio:1; padding:16px;
-                 font-size:18px; font-weight:600; cursor:pointer;
-                 background:var(--panel); border:1px solid var(--line); border-radius:10px;
-                 color:inherit; }
-    .bigchoice.active { border-color:var(--accent); }
-    .bigchoice .bcicon { font-size:34px; line-height:1; }
     /* index level */
-    #view.browse.show-index #browseSelect { display:none; }
     #view.browse.show-index #tree { display:block; width:100%; flex:1 1 auto; }
     /* detail level */
     #view.browse.show-detail #tree   { display:none; }
@@ -584,11 +575,6 @@
       width:13px; height:13px; border-radius:50%; background:var(--accent); border:0; }
     .player .pseek::-moz-range-thumb { width:13px; height:13px; border-radius:50%;
       background:var(--accent); border:0; }
-  }
-  /* Landscape phones: vertical space is scarce, so put the landing tiles in
-     a single row. */
-  @media (max-width: 760px) and (orientation: landscape) {
-    #view.browse #browseSelect { grid-template-columns:repeat(4, 1fr); }
   }
 </style>
 </head>

@@ -51,6 +51,12 @@ const GAPLESS_PREF = "gapless_stream";
 // container. Everything else gets true Opus in Ogg, with the tier's MP3
 // bitrate as the no-Opus fallback.
 const QUALITY_PREF = "stream_quality";
+// ReplayGain pref (Settings → Playback): "album" (default) | "track" | "off".
+// Read at playAlbum time, like the stream prefs. Album mode keeps one constant
+// gain for the whole album, so gapless transitions and the album's dynamics are
+// untouched; track mode levels every track on its own.
+const RG_PREF = "replaygain";
+let rgMode = "album";
 const CAF_PREF = "stream_caf";           // experimental: Opus-in-CAF on Apple
 const QUALITY_TIERS = {
   opus_high: { opus: 160, aac: 192, mp3: 256 },
@@ -110,8 +116,35 @@ export function prewarmStream(albumPath) {
        + "&codec=" + q.codec + "&br=" + q.br).catch(() => {});
 }
 
+// Linear gain for a queue entry under `mode`: the preferred scope's gain (the
+// other scope as fallback), capped by its peak so it can never clip. Files with
+// no ReplayGain tags play untouched.
+function rgLinear(t, mode = rgMode) {
+  const rg = t && t.rg;
+  if (mode === "off" || !rg) return 1;
+  for (const scope of mode === "track" ? ["track", "album"] : ["album", "track"]) {
+    const g = rg[scope + "_gain"];
+    if (typeof g !== "number") continue;
+    let lin = Math.pow(10, g / 20);
+    const pk = rg[scope + "_peak"];
+    if (typeof pk === "number" && pk > 0) lin = Math.min(lin, 1 / pk);
+    return lin;
+  }
+  return 1;
+}
+
+// <audio> backend: element volume can only attenuate (max 1), and iOS ignores
+// it entirely (volume is hardware-only there). Stream mode is one continuous
+// album resource, so it always uses album gain — a per-track volume change
+// would land late, on the next timeupdate after each boundary.
+function mApplyGain() {
+  if (!mAudio) return;
+  const mode = rgMode === "off" ? "off" : (mStreamOn ? "album" : rgMode);
+  try { mAudio.volume = Math.min(1, rgLinear(queue[index], mode)); } catch { /* read-only */ }
+}
+
 let bar = null;
-let queue = [];          // [{ path, title, artist, track }]
+let queue = [];          // [{ path, title, artist, track, bitrate, rg }]
 let index = -1;
 let currentAlbumPath = null;   // album dir of the playing queue, for "jump to album"
 let reveal = null;             // callback to show the playing album in Browse
@@ -258,6 +291,7 @@ function mStart(i, offset) {
   mWantPos = offset || 0;
   mRetries = 0;
   bar.classList.add("show");
+  mApplyGain();
   mLoadSrc(offset || 0);
   reflectTrack();
   els.play.innerHTML = ICON.pause;
@@ -380,6 +414,7 @@ function mStreamStart(i, offset) {
   index = i;
   playing = true;
   bar.classList.add("show");
+  mApplyGain();
   els.play.innerHTML = ICON.pause;
   mRetries = 0;
   const want = mStreamCodec + "@" + mStreamBr;
@@ -530,8 +565,10 @@ export function playAlbum(tracks, startIndex = 0, albumPath = null) {
     artist: t.artist || "",
     track: (t.track || "").split("/")[0],
     bitrate: t.bitrate || "",
+    rg: t.rg || null,
   }));
   currentAlbumPath = albumPath;
+  rgMode = getPref(RG_PREF, "album");
   if (!IS_MOBILE && !ensureCtx()) return;
   // Stream mode needs a real album dir (the stream is per-album); fall back to the
   // per-track backend for loose/search playback or when the pref is off.
@@ -628,7 +665,13 @@ function parseGapless(b) {
 function makeSource(buffer, token) {
   const src = ctx.createBufferSource();
   src.buffer = buffer;
-  src.connect(gain);
+  // Per-source ReplayGain node, so a gain change lands on the exact sample the
+  // next track starts (track mode) with no ramp or timer involved.
+  const rg = ctx.createGain();
+  rg.gain.value = rgLinear(queue[token]);
+  src.connect(rg);
+  rg.connect(gain);
+  src._rg = rg;
   src._gen = gen;
   src._token = token;
   src._natural = true;
@@ -640,6 +683,7 @@ function stopSource(src) {
   if (!src) return;
   try { src._natural = false; src.stop(); } catch { /* not started */ }
   try { src.disconnect(); } catch { /* ignore */ }
+  try { if (src._rg) src._rg.disconnect(); } catch { /* ignore */ }
 }
 
 function clearNext() {
